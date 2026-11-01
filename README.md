@@ -739,6 +739,11 @@ All entities are optional, add the ones you need under the `lock:` block with a 
 
 ---
 
+# 🌉 Cloud Bridge (Experimental)
+The component can stand in for a Nuki Bridge: it registers with the Nuki cloud and relays app commands to the lock over BLE, so the Nuki app works away from home. Not all paths were fully tested.
+
+---
+
 # 🛠️ Troubleshooting
 
 **Debug logging**
