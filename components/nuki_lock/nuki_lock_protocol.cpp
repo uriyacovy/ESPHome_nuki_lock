@@ -875,8 +875,61 @@ CmdResult NukiLock::commit_config_write() {
   CmdResult result = this->set_from_config(this->config_write_buffer_);
   if (result != CmdResult::Working) {
     this->config_write_pending_ = false;
+    if (result == CmdResult::Success) {
+      // Several writes before the next read are checked together, against what the lock had
+      // before the first of them
+      if (!this->config_verify_pending_) {
+        this->create_new_config(&this->config_, &this->config_before_write_);
+        this->config_verify_pending_ = true;
+      }
+      this->create_new_config(&this->config_write_buffer_, &this->config_written_);
+    }
   }
   return result;
+}
+
+// Every setting of a config write: checked one by one, so the warning can name it
+#define NUKI_CONFIG_SETTINGS(X) \
+  X(name) X(latitude) X(longitude) X(autoUnlatch) X(pairing_enabled) X(buttonEnabled) X(ledEnabled) \
+  X(ledBrightness) X(timeZoneOffset) X(dstMode) X(fobAction1) X(fobAction2) X(fobAction3) X(singleLock) \
+  X(advertisingMode) X(timeZoneId)
+#define NUKI_ADVANCED_CONFIG_SETTINGS(X) \
+  X(unlockedPositionOffsetDegrees) X(lockedPositionOffsetDegrees) X(singleLockedPositionOffsetDegrees) \
+  X(unlockedToLockedTransitionOffsetDegrees) X(lockNgoTimeout) X(singleButtonPressAction) \
+  X(doubleButtonPressAction) X(detachedCylinder) X(batteryType) X(automaticBatteryTypeDetection) \
+  X(unlatchDuration) X(autoLockTimeOut) X(autoUnLockDisabled) X(nightModeEnabled) X(nightModeStartTime) \
+  X(nightModeEndTime) X(nightModeAutoLockEnabled) X(nightModeAutoUnlockDisabled) \
+  X(nightModeImmediateLockOnStart) X(autoLockEnabled) X(immediateAutoLockEnabled) X(autoUpdateEnabled) \
+  X(motorSpeed) X(enable_slow_speed_during_night_mode)
+// The structs are packed, so the fields are compared as bytes
+#define NUKI_VERIFY_SETTING(field) \
+  if (memcmp(&written.field, &before.field, sizeof(written.field)) != 0 && \
+      memcmp(&reported.field, &written.field, sizeof(written.field)) != 0) { \
+    ESP_LOGW(TAG, "The lock answered the write of " #field " with success, but does not report the written value"); \
+  }
+
+void NukiLock::verify_config_write() {
+  if (!this->config_verify_pending_) {
+    return;
+  }
+  this->config_verify_pending_ = false;
+  const NewConfig &before = this->config_before_write_;
+  const NewConfig &written = this->config_written_;
+  NewConfig reported;
+  this->create_new_config(&this->config_, &reported);
+  NUKI_CONFIG_SETTINGS(NUKI_VERIFY_SETTING)
+}
+
+void NukiLock::verify_advanced_config_write() {
+  if (!this->advanced_config_verify_pending_) {
+    return;
+  }
+  this->advanced_config_verify_pending_ = false;
+  const NewAdvancedConfig &before = this->advanced_config_before_write_;
+  const NewAdvancedConfig &written = this->advanced_config_written_;
+  NewAdvancedConfig reported;
+  this->create_new_advanced_config(&this->advanced_config_, &reported);
+  NUKI_ADVANCED_CONFIG_SETTINGS(NUKI_VERIFY_SETTING)
 }
 
 CmdResult NukiLock::begin_advanced_config_write(AdvancedConfig** out_config) {
@@ -901,6 +954,14 @@ CmdResult NukiLock::commit_advanced_config_write() {
   CmdResult result = this->set_from_advanced_config(this->advanced_config_write_buffer_);
   if (result != CmdResult::Working) {
     this->advanced_config_write_pending_ = false;
+    if (result == CmdResult::Success) {
+      // See commit_config_write()
+      if (!this->advanced_config_verify_pending_) {
+        this->create_new_advanced_config(&this->advanced_config_, &this->advanced_config_before_write_);
+        this->advanced_config_verify_pending_ = true;
+      }
+      this->create_new_advanced_config(&this->advanced_config_write_buffer_, &this->advanced_config_written_);
+    }
   }
   return result;
 }
@@ -929,6 +990,7 @@ void NukiLock::handle_return_message(Command returnCode, unsigned char* data, ui
     case Command::Config : {
       memcpy(&this->config_, data, dataLen);
       this->config_fetched_at_ms_ = esp_timer_get_time() / 1000;
+      this->verify_config_write();
       if (this->debug_nuki_readable_data_) {
         log_config(this->config_, true);
       }
@@ -938,6 +1000,7 @@ void NukiLock::handle_return_message(Command returnCode, unsigned char* data, ui
     case Command::AdvancedConfig : {
       memcpy(&this->advanced_config_, data, dataLen);
       this->advanced_config_fetched_at_ms_ = esp_timer_get_time() / 1000;
+      this->verify_advanced_config_write();
       if (this->debug_nuki_readable_data_) {
         log_advanced_config(this->advanced_config_, true);
       }
