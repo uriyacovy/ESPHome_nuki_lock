@@ -605,6 +605,19 @@ class NukiLock : public NukiBle {
     bool advanced_config_write_pending_ = false;
     AdvancedConfig advanced_config_write_buffer_;
 
+    // A lock can answer a settings write with success and not keep the value (seen with the
+    // advertising mode on a Smart Lock 3.0 Pro). After a successful write, what was sent and
+    // what the lock had before are kept until the config is read the next time; a setting
+    // that write changed and the lock does not report is then logged as a warning.
+    void verify_config_write();
+    void verify_advanced_config_write();
+    bool config_verify_pending_ = false;
+    NewConfig config_before_write_;
+    NewConfig config_written_;
+    bool advanced_config_verify_pending_ = false;
+    NewAdvancedConfig advanced_config_before_write_;
+    NewAdvancedConfig advanced_config_written_;
+
     // Set whenever config_/advanced_config_ is freshly populated (handle_return_message()'s
     // Command::Config/Command::AdvancedConfig cases) - lets begin_config_write()/
     // begin_advanced_config_write() decide whether that snapshot is still within
