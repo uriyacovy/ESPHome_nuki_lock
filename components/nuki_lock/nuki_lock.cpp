@@ -597,10 +597,22 @@ bool NukiLockComponent::door_report_next(bool *open) {
 #endif
 }
 
-bool NukiLockComponent::door_report_due() {
-    bool open;
-    return this->door_report_next(&open) &&
-           (this->door_report_retry_at_ == 0 || (int32_t) (millis() - this->door_report_retry_at_) >= 0);
+bool NukiLockComponent::door_report_ready(bool *open, bool *urgent) {
+    *urgent = false;
+    if (!this->nuki_lock_.is_paired_with_lock() || !this->door_report_next(open)) {
+        return false;
+    }
+    if (this->door_report_retry_at_ != 0 && (int32_t) (millis() - this->door_report_retry_at_) < 0) {
+        return false;  // waiting for the retry delay
+    }
+    if (this->door_report_held(*open)) {
+        return false;
+    }
+    // The lock holds the latch back until it hears the door open, so the first OPEN after
+    // the door opened is the one report where every second counts. Its retries, CLOSED
+    // and the reports that only catch the lock up can wait their turn like any command.
+    *urgent = *open && this->door_report_open_owed_ && this->door_report_retries_used_ == 0;
+    return true;
 }
 
 void NukiLockComponent::report_door_sensor_step() {
@@ -1153,12 +1165,14 @@ void NukiLockComponent::loop()
     // more often (50ms) in that case so multi-step handshakes progress close to BLE speed.
     uint32_t current_time = millis();
     uint32_t loop_interval = this->nuki_op_active_ ? 50 : 500;
-#ifdef USE_BINARY_SENSOR
-    // The lock can hold the latch back after an unlatch until it hears the door open.
-    if (this->door_report_due()) {
+    // Which door report can go out now, if any. An urgent one (see door_report_ready())
+    // doesn't wait for the idle throttle here or for the cooldown below.
+    bool door_open = false;
+    bool door_urgent = false;
+    bool door_ready = !this->nuki_op_active_ && this->door_report_ready(&door_open, &door_urgent);
+    if (door_urgent) {
         loop_interval = 0;
     }
-#endif
     if (current_time - this->last_loop_time_ < loop_interval) {
         return;
     }
@@ -1180,11 +1194,7 @@ void NukiLockComponent::loop()
     // Once a Nuki BLE operation is in flight (nuki_op_active_), it must keep being
     // re-driven every tick regardless of the cooldown below - the cooldown only applies
     // *between* completed operations, never while one is still working towards a result.
-    bool skip_cooldown = false;
-#ifdef USE_BINARY_SENSOR
-    skip_cooldown = this->door_report_due();
-#endif
-    if (!this->nuki_op_active_ && !skip_cooldown && millis() - last_command_executed_time_ < command_cooldown_millis) {
+    if (!this->nuki_op_active_ && !door_urgent && millis() - last_command_executed_time_ < command_cooldown_millis) {
         // Give the lock time to terminate the previous command
         uint64_t millisSinceLastExecution = millis() - last_command_executed_time_;
         uint64_t millisLeft = (millisSinceLastExecution < command_cooldown_millis) ? command_cooldown_millis - millisSinceLastExecution : 1;
@@ -1196,28 +1206,34 @@ void NukiLockComponent::loop()
         // Only one Nuki BLE command can be in flight at a time. Whichever operation is
         // already active keeps being re-invoked (regardless of which other flags below
         // are also true) until it reaches a terminal result; only then can a new
-        // operation be picked, in priority order: PIN validation, door report, lock actions, queued
-        // entity/service commands, then the various periodic polls.
+        // operation be picked, in priority order: PIN validation, an urgent door report,
+        // lock actions, queued entity/service commands, any other door report, then the
+        // various periodic polls.
         bool idle = false;
         if (!this->nuki_op_active_) {
             this->door_report_in_flight_ = false;  // in case the report was cut short elsewhere
         }
+        auto start_door_report = [this, door_open] {
+            ESP_LOGD(TAG, "Reporting door sensor state...");
+            this->door_report_retry_at_ = 0;
+            this->door_report_held_since_ = 0;  // a later hold gets its full time again
+            this->door_sensor_report_sending_open_ = door_open;
+            this->nuki_op_active_ = true;
+            this->nuki_op_step_ = [this] { this->report_door_sensor_step(); };
+            this->nuki_op_step_();
+        };
         if (this->nuki_op_active_) {
             this->nuki_op_step_();
         } else if (this->pin_validation_pending_) {
             this->nuki_op_active_ = true;
             this->nuki_op_step_ = [this] { this->validate_pin_step(); };
             this->nuki_op_step_();
-        } else if (bool door_open; this->door_report_due() && this->door_report_next(&door_open) &&
-                   !this->door_report_held(door_open)) {
-            // Door reports go before our own commands.
-            ESP_LOGD(TAG, "Reporting door sensor state...");
-            this->door_report_retry_at_ = 0;
-            this->door_sensor_report_sending_open_ = door_open;
-            this->nuki_op_active_ = true;
-            this->nuki_op_step_ = [this] { this->report_door_sensor_step(); };
-            this->nuki_op_step_();
-            command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
+        } else if (door_ready && door_urgent) {
+            // The door just opened: this goes before our own commands
+            start_door_report();
+            // It skipped the cooldown of the command before it; don't shorten that one (it
+            // can be the retry delay of a failed lock action)
+            command_cooldown_millis = std::max<uint32_t>(command_cooldown_millis, COOLDOWN_COMMANDS_MILLIS);
         } else if (this->action_attempts_ > 0) {
             this->nuki_op_active_ = true;
             this->nuki_op_step_ = [this] { this->execute_lock_action_step(); };
@@ -1229,6 +1245,9 @@ void NukiLockComponent::loop()
             this->nuki_op_step_();
             // command_cooldown_millis is set by process_pending_nuki_command() itself -
             // it differs between success, a retry-after-failure, and exhausted retries.
+        } else if (door_ready) {
+            start_door_report();
+            command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
         } else if (this->status_update_) {
             ESP_LOGD(TAG, "Requesting status...");
             this->nuki_op_active_ = true;

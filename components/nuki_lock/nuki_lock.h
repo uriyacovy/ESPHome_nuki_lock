@@ -337,9 +337,12 @@ class NukiLockComponent :
         void update_auth_data();
         void update_battery_report();
         void report_door_sensor_step();
-        // The door state to report next, if any (open is set to it), and whether it is due now
+        // The door state to report next, if any (open is set to it)
         bool door_report_next(bool *open);
-        bool door_report_due();
+        // Whether that report can be sent now (paired, no retry delay running, not held),
+        // and whether it is urgent: only the first OPEN after the door opened is, and only
+        // that one goes before lock actions and queued commands and skips the cooldown
+        bool door_report_ready(bool *open, bool *urgent);
         bool door_report_held(bool open);
         void validate_pin();
         void validate_pin_step();
