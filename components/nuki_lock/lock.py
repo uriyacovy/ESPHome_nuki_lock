@@ -1,12 +1,19 @@
 import logging
+import re
 from pathlib import Path
 from esphome.core import CORE
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation
-from esphome.components.esp32 import add_idf_component, add_idf_sdkconfig_option, arduino_bundles_libsodium
+from esphome.components.esp32 import (
+    add_idf_component,
+    add_idf_sdkconfig_option,
+    arduino_bundles_libsodium,
+    request_tls,
+    require_full_certificate_bundle,
+)
 from esphome.components.noise import LIBSODIUM_VERSION
-from esphome.components import esp32_ble, esp32_ble_tracker, lock, binary_sensor, text_sensor, sensor, switch, button, number, select
+from esphome.components import esp32_ble, esp32_ble_tracker, lock, binary_sensor, text_sensor, sensor, switch, button, number, select, event
 from esphome.components.esp32_ble import BTLoggers
 from esphome.const import (
     CONF_ID,
@@ -37,7 +44,10 @@ DEPENDENCIES = ["esp32_ble_tracker"]
 
 # ESP-IDF component compiling the libsodium modules ESPHome's port leaves out
 NUKI_SODIUM_DIR = Path(__file__).resolve().parent / "nuki_sodium"
-AUTO_LOAD = ["binary_sensor", "text_sensor", "sensor", "switch", "button", "number", "select", "esp32_ble_client"]
+# "event" and "json" are for the cloud bridge. They can't be loaded only when `bridge:` is set:
+# AUTO_LOAD that depends on the config runs after the check of DEPENDENCIES, which
+# esp32_ble_client has to satisfy here. Unused, neither ends up in the firmware.
+AUTO_LOAD = ["binary_sensor", "text_sensor", "sensor", "switch", "button", "number", "select", "esp32_ble_client", "event", "json"]
 
 CONF_CONNECTED_BINARY_SENSOR = "connected"
 CONF_PAIRED_BINARY_SENSOR = "paired"
@@ -223,6 +233,16 @@ CONF_HYBRID_FALLBACK_TIMEOUT = "fallback_timeout"
 CONF_HYBRID_OFFLINE_UPDATE_INTERVAL = "offline_update_interval"
 CONF_HYBRID_CONNECTED_BINARY_SENSOR = "connected"
 
+CONF_BRIDGE = "bridge"
+CONF_HOST_INDEX = "host_index"
+CONF_WS_TOKEN = "ws_token"
+CONF_BRIDGE_ID = "bridge_id"
+CONF_NUKI_ID = "nuki_id"
+CONF_DEVICE_TYPE = "device_type"
+CONF_CLOUD_STATUS = "cloud_status"
+CONF_CLOUD_EVENT = "cloud_event"
+CONF_RESET_REGISTRATION_BUTTON = "reset_registration"
+
 CONF_ON_PAIRING_MODE_ON = "on_pairing_mode_on_action"
 CONF_ON_PAIRING_MODE_OFF = "on_pairing_mode_off_action"
 CONF_ON_PAIRED = "on_paired_action"
@@ -234,6 +254,10 @@ NukiLockComponent = nuki_lock_ns.class_('NukiLockComponent', lock.Lock, cg.Compo
 # Buttons
 NukiLockUnpairButton = nuki_lock_ns.class_("NukiLockUnpairButton", button.Button, cg.Component)
 NukiLockRequestCalibrationButton = nuki_lock_ns.class_("NukiLockRequestCalibrationButton", button.Button, cg.Component)
+NukiLockResetBridgeRegistrationButton = nuki_lock_ns.class_("NukiLockResetBridgeRegistrationButton", button.Button, cg.Component)
+
+# Bridge
+NukiBridge = nuki_lock_ns.class_("NukiBridge")
 
 # Switches
 NukiLockPairingModeSwitch = nuki_lock_ns.class_("NukiLockPairingModeSwitch", switch.Switch, cg.Component)
@@ -314,6 +338,22 @@ EventLogReceivedTrigger = nuki_lock_ns.class_("EventLogReceivedTrigger", automat
 
 # The id is sent to the lock as authorization name, which has a fixed 32 byte field
 DEVICE_NAME_MAX_LEN = 32
+
+
+def _validate_bridge_token(value):
+    value = cv.string_strict(value)
+    # It is stored as 36 characters and sent as a URL parameter
+    if not re.fullmatch(r"[A-Za-z0-9._~-]{1,36}", value):
+        raise cv.Invalid("ws_token has to be 1 to 36 characters out of A-Z, a-z, 0-9, '-', '.', '_' and '~'")
+    return value
+
+
+def _validate_bridge(config):
+    if (CONF_WS_TOKEN in config) != (CONF_HOST_INDEX in config):
+        raise cv.Invalid(f"'{CONF_WS_TOKEN}' and '{CONF_HOST_INDEX}' have to be set together")
+    if CONF_BRIDGE_ID in config and CONF_WS_TOKEN not in config:
+        raise cv.Invalid(f"'{CONF_BRIDGE_ID}' needs the '{CONF_WS_TOKEN}' and '{CONF_HOST_INDEX}' it was assigned for")
+    return config
 
 
 def _validate_device_name(config):
@@ -741,6 +781,35 @@ CONFIG_SCHEMA = cv.All(
                     }
                 ),
                 cv.requires_component("mqtt"),
+            ),
+            cv.Optional(CONF_BRIDGE): cv.All(
+                cv.Schema(
+                    {
+                        cv.GenerateID(): cv.declare_id(NukiBridge),
+                        # Identity of an existing registration; without it the bridge registers itself
+                        cv.Optional(CONF_HOST_INDEX): cv.int_range(min=1, max=50),
+                        cv.Optional(CONF_WS_TOKEN): _validate_bridge_token,
+                        cv.Optional(CONF_BRIDGE_ID): cv.int_range(min=1, max=0xFFFFFFFF),
+                        cv.Optional(CONF_NUKI_ID): cv.int_range(min=1, max=0xFFFFFFFF),
+                        cv.Optional(CONF_DEVICE_TYPE, default=4): cv.uint8_t,
+                        cv.Optional(CONF_CLOUD_STATUS): text_sensor.text_sensor_schema(
+                            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                            icon="mdi:cloud-sync",
+                        ),
+                        cv.Optional(CONF_CLOUD_EVENT): event.event_schema(
+                            event.Event,
+                            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                            icon="mdi:bell-ring-outline",
+                        ),
+                        cv.Optional(CONF_RESET_REGISTRATION_BUTTON): button.button_schema(
+                            NukiLockResetBridgeRegistrationButton,
+                            entity_category=ENTITY_CATEGORY_CONFIG,
+                            icon="mdi:cloud-refresh",
+                        ),
+                    }
+                ),
+                _validate_bridge,
+                cv.requires_component("network"),
             ),
             cv.Optional(CONF_ON_PAIRING_MODE_ON): automation.validate_automation(
                 {
@@ -1234,6 +1303,52 @@ async def to_code(config):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
         await automation.build_automation(trigger, [(LogEntry, "x")], conf)
 
+    # Bridge
+    if bridge_conf := config.get(CONF_BRIDGE):
+        cg.add_define("USE_NUKI_LOCK_BRIDGE")
+        add_idf_component(
+            name="espressif/esp_websocket_client",
+            ref="^1.2.0",
+        )
+        # The bridge's websocket runs over esp-tls, which ESPHome compiles out unless asked for
+        request_tls()
+        require_full_certificate_bundle()
+
+        bridge_var = cg.new_Pvariable(
+            bridge_conf[CONF_ID],
+            var,
+            f"{config[CONF_ID].id[:5]}_br",
+        )
+        if ws_token := bridge_conf.get(CONF_WS_TOKEN):
+            cg.add(bridge_var.set_ws_token(ws_token))
+            cg.add(bridge_var.set_host_index(bridge_conf[CONF_HOST_INDEX]))
+        if bridge_id := bridge_conf.get(CONF_BRIDGE_ID):
+            cg.add(bridge_var.set_bridge_id(bridge_id))
+        if nuki_id := bridge_conf.get(CONF_NUKI_ID):
+            cg.add(bridge_var.set_nuki_id(nuki_id))
+        cg.add(bridge_var.set_device_type(bridge_conf[CONF_DEVICE_TYPE]))
+        if cloud_status := bridge_conf.get(CONF_CLOUD_STATUS):
+            sens = await text_sensor.new_text_sensor(cloud_status)
+            cg.add(bridge_var.set_cloud_status_sensor(sens))
+        if cloud_event := bridge_conf.get(CONF_CLOUD_EVENT):
+            ev = await event.new_event(
+                cloud_event,
+                event_types=[
+                    "connected",
+                    "disconnected",
+                    "bridge_id_received",
+                    "keyturner_request",
+                    "keyturner_response",
+                    "keyturner_event",
+                    "error",
+                ],
+            )
+            cg.add(bridge_var.set_cloud_event(ev))
+        if reset_registration := bridge_conf.get(CONF_RESET_REGISTRATION_BUTTON):
+            b = await button.new_button(reset_registration)
+            await cg.register_parented(b, config[CONF_ID])
+        cg.add(var.set_bridge(bridge_var))
+
     # Libraries
     if arduino_bundles_libsodium():
         # arduino-esp32 (below IDF 6.0) ships espressif/libsodium, and ESPHome's
@@ -1302,6 +1417,9 @@ def _final_validate(config):
 
             if not api_conf.get("homeassistant_services", False):
                 LOGGER.warning("Enable homeassistant_services to use nuki event logs.")
+
+        if CONF_BRIDGE in config and config.get(CONF_PAIRING_AS_APP) is True:
+            LOGGER.warning("bridge needs pairing_as_app: false, the Nuki cloud only knows a lock that is paired as a bridge (re-pair the lock after changing it).")
 
         if CONF_HYBRID_MODE in config:
             if config.get(CONF_PAIRING_AS_APP) is False:

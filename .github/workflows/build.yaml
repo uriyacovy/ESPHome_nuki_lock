@@ -16,6 +16,7 @@ jobs:
           - file: .github/arduino-component-encryption.yaml
           - file: .github/idf-component-encryption.yaml
           - file: .github/idf-component-hybrid.yaml
+          - file: .github/idf-component-bridge.yaml
     steps:
       - name: Checkout
         uses: actions/checkout@v4.2.2

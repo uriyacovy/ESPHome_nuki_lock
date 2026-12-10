@@ -39,6 +39,11 @@ void NukiLockComponent::process_key_turner_state() {
 
     this->status_update_consecutive_errors_ = 0;
     this->connected_ = true;
+#ifdef USE_NUKI_LOCK_BRIDGE
+    if (this->bridge_ != nullptr) {
+        this->bridge_->on_lock_reachable();
+    }
+#endif
 
     LockState current_lock_state = this->retrieved_key_turner_state_.lockState;
     char current_lock_state_as_string[30] = {0};
@@ -348,6 +353,12 @@ void NukiLockComponent::update_config() {
             this->advertising_mode_select_->publish_state(str);
         }
         #endif
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+        if (this->bridge_ != nullptr) {
+            this->bridge_->announce_lock();
+        }
+#endif
     } else {
         ESP_LOGE(TAG, "request_config has resulted in %s (%d)", str, conf_req_result);
         this->config_update_ = true;
@@ -675,9 +686,14 @@ void NukiLockComponent::report_door_sensor_step() {
 bool NukiLockComponent::door_report_held(bool open) {
     // CLOSED reports sent while the motor ran went unanswered, so wait for it to stop. OPEN
     // releases the latch and never waits. The lock state can be stale, hence the cap.
+    // After an app command the motor runs while our polls are held back, so the lock state
+    // never shows it; treat a busy relay as moving too.
     static const uint32_t MAX_HOLD_MS = 5000;
     bool moving = this->last_lock_state_ == LockState::Locking || this->last_lock_state_ == LockState::Unlocking ||
                   this->last_lock_state_ == LockState::Unlatching;
+#ifdef USE_NUKI_LOCK_BRIDGE
+    moving = moving || this->nuki_lock_.is_relay_busy();
+#endif
     if (open || !moving) {
         this->door_report_held_since_ = 0;
         return false;
@@ -1156,6 +1172,15 @@ void NukiLockComponent::loop()
     // 500ms, since BLE connection state benefits from being processed promptly.
     this->nuki_lock_.loop();
 
+    // A request of the app that the bridge relays takes the command slot here, see can_relay()
+    bool relay_active = false;
+#ifdef USE_NUKI_LOCK_BRIDGE
+    if (this->bridge_ != nullptr) {
+        this->bridge_->loop();
+    }
+    relay_active = this->nuki_lock_.relay_active();
+#endif
+
     // Throttle to every 500ms while idle - there's nothing to gain from running this any
     // faster when there's no operation in flight. But while a Nuki BLE operation is active,
     // each tick only advances its challenge/command/accept state machine by one step, so a
@@ -1168,7 +1193,7 @@ void NukiLockComponent::loop()
     // doesn't wait for the idle throttle here or for the cooldown below.
     bool door_open = false;
     bool door_urgent = false;
-    bool door_ready = !this->nuki_op_active_ && this->door_report_ready(&door_open, &door_urgent);
+    bool door_ready = !this->nuki_op_active_ && !relay_active && this->door_report_ready(&door_open, &door_urgent);
     if (door_urgent) {
         loop_interval = 0;
     }
@@ -1207,7 +1232,8 @@ void NukiLockComponent::loop()
         // are also true) until it reaches a terminal result; only then can a new
         // operation be picked, in priority order: PIN validation, an urgent door report,
         // lock actions, queued entity/service commands, any other door report, then the
-        // various periodic polls.
+        // various periodic polls. A request of the app relayed by the bridge counts as an
+        // operation too: none of ours starts until the lock has answered it.
         bool idle = false;
         if (!this->nuki_op_active_) {
             this->door_report_in_flight_ = false;  // in case the report was cut short elsewhere
@@ -1223,6 +1249,8 @@ void NukiLockComponent::loop()
         };
         if (this->nuki_op_active_) {
             this->nuki_op_step_();
+        } else if (relay_active) {
+            idle = true;
         } else if (this->pin_validation_pending_) {
             this->nuki_op_active_ = true;
             this->nuki_op_step_ = [this] { this->validate_pin_step(); };
@@ -1247,6 +1275,12 @@ void NukiLockComponent::loop()
         } else if (door_ready) {
             start_door_report();
             command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
+#ifdef USE_NUKI_LOCK_BRIDGE
+        } else if (this->nuki_lock_.is_relay_busy()) {
+            // The app is talking to the lock through the cloud and may send more; polls wait
+            // until it is done.
+            idle = true;
+#endif
         } else if (this->status_update_) {
             ESP_LOGD(TAG, "Requesting status...");
             this->nuki_op_active_ = true;
@@ -1319,10 +1353,30 @@ void NukiLockComponent::loop()
             // Pair Nuki (pair_nuki() performs one step per call and reports progress via
             // its return value, so this does not block loop() while pairing is ongoing)
             AuthorizationIdType type = this->pairing_as_app_.value_or(false) ? AuthorizationIdType::App : AuthorizationIdType::Bridge;
+            bool can_pair = true;
+#ifdef USE_NUKI_LOCK_BRIDGE
+            if (type == AuthorizationIdType::Bridge && this->bridge_ != nullptr) {
+                if (this->bridge_->get_bridge_id() != 0) {
+                    // Pair as the cloud bridge itself, named like a Bridge v2 ("Nuki_Bridge_%08X").
+                    char name[24];
+                    snprintf(name, sizeof(name), "Nuki_Bridge_%08" PRIX32, this->bridge_->get_bridge_id());
+                    this->nuki_lock_.set_pairing_identity(this->bridge_->get_bridge_id(), name);
+                } else {
+                    // The lock has to know us under the id the Nuki cloud assigns to this
+                    // bridge; a pairing made before that would have to be done again.
+                    can_pair = false;
+                    static uint32_t last_log = 0;
+                    if (last_log == 0 || millis() - last_log > 10000) {
+                        last_log = millis() | 1;
+                        ESP_LOGW(TAG, "Pairing waits for the Nuki cloud to register the bridge (it needs Internet access)");
+                    }
+                }
+            }
+#endif
 
             App.feed_wdt();
 
-            bool paired = this->nuki_lock_.pair_nuki(type) == PairingResult::Success;
+            bool paired = can_pair && this->nuki_lock_.pair_nuki(type) == PairingResult::Success;
 
             App.feed_wdt();
 
@@ -1509,6 +1563,12 @@ void NukiLockComponent::setup() {
         }
         #endif
     }
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+    if (this->bridge_ != nullptr) {
+        this->bridge_->setup();
+    }
+#endif
 }
 
 void NukiLockComponent::setup_lock(bool new_pairing) {
@@ -1776,6 +1836,12 @@ void NukiLockComponent::dump_config() {
     LOG_SELECT(TAG, "Battery Type", this->battery_type_select_);
     LOG_SELECT(TAG, "Motor Speed", this->motor_speed_select_);
     #endif
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+    if (this->bridge_ != nullptr) {
+        this->bridge_->dump_config();
+    }
+#endif
 }
 
 void NukiLockComponent::notify(EventType event_type) {
@@ -1810,6 +1876,11 @@ void NukiLockComponent::notify(EventType event_type) {
         // The lock's state moved on (e.g. the motor stopped), so it may take the report now.
         if (this->door_report_retry_at_ != 0) {
             this->door_report_retry_at_ = millis() | 1;
+        }
+#endif
+#ifdef USE_NUKI_LOCK_BRIDGE
+        if (this->bridge_ != nullptr) {
+            this->bridge_->send_keyturner_event();
         }
 #endif
 
@@ -1867,6 +1938,12 @@ void NukiLockComponent::unpair() {
 
     this->setup_intervals(false);
     this->pin_validation_pending_ = false;
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+    if (this->bridge_ != nullptr) {
+        this->bridge_->announce_lock();  // it is gone
+    }
+#endif
 
     ESP_LOGI(TAG, "Unpaired Nuki! Turn on Pairing Mode to pair a new Nuki.");
 }
@@ -1954,6 +2031,12 @@ void NukiLockUnpairButton::press_action() {
 void NukiLockRequestCalibrationButton::press_action() {
     this->parent_->request_calibration();
 }
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+void NukiLockResetBridgeRegistrationButton::press_action() {
+    this->parent_->reset_bridge_registration();
+}
+#endif
 #endif
 
 #ifdef USE_SELECT

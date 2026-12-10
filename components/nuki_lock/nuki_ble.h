@@ -14,6 +14,7 @@
 #include "nuki_ble_constants.h"
 #include "nuki_accessories.h"
 
+#include "esphome/core/defines.h"
 #include "esphome/core/preferences.h"
 #include "esphome/core/helpers.h"
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
@@ -243,6 +244,31 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
      */
     void get_authorization_entries(std::vector<AuthorizationEntry>* requestedAuthorizationEntries);
 
+#ifdef USE_NUKI_LOCK_BRIDGE
+    /**
+     * @brief Relay an end-to-end encrypted payload directly to the lock's USDIO characteristic
+     *
+     * The lock answers a relayed request like one of our own commands, on the same
+     * connection. The caller must not start one while one of our own commands is running,
+     * and none of ours may start while relay_active().
+     *
+     * @return false if it could not be sent (the callback is not called then)
+     */
+    // Called with each lock indication (true, data); then once with (true, nullptr, 0) when the
+    // lock has gone quiet, or (false, nullptr, 0) if it never answered.
+    using RelayCallback = std::function<void(bool ok, const uint8_t *resp, size_t resplen)>;
+    bool start_relay(const uint8_t *data, size_t len, RelayCallback callback);
+    // A relayed request is on the link: waiting for the lock's answer, or for the lock to
+    // go quiet after it.
+    bool relay_active() const { return this->relay_active_; }
+    // A relay that already got its answer is only waiting for trailing indications, so a
+    // new request may take over the link.
+    bool can_start_relay() const { return !this->relay_active_ || this->relay_answered_; }
+    // True while a relay is active or lingering after one, so our own polls stay off the
+    // link while the app may still send follow-up requests.
+    bool is_relay_busy() const;
+    void check_relay_timeout();
+#endif
     /**
      * @brief Sends a new authorization entry to the lock via BLE
      *
@@ -363,6 +389,14 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     * @return RSSI value
     */
     int get_rssi() const;
+    // ID and name the lock records for this authorization at pairing. A bridge must use
+    // its cloud bridgeId here, or the Nuki app/cloud treat it as an unknown bridge.
+    void set_pairing_identity(uint32_t id, const std::string &name) {
+      this->device_id_ = id;
+      this->pairing_name_ = name;
+    }
+    // Lock UUID from pairing as "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"; false if never captured.
+    bool get_lock_uuid(char *out, size_t len) const;
 
     /**
     * @brief Returns the timestamp in milliseconds when the last ble beacon has been received from the device
@@ -651,6 +685,7 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     esphome::ESPPreferenceObject ble_address_pref_;
     esphome::ESPPreferenceObject secret_key_pref_;
     esphome::ESPPreferenceObject auth_id_pref_;
+    esphome::ESPPreferenceObject lock_uuid_pref_;
     esphome::ESPPreferenceObject security_pincode_pref_;
     esphome::ESPPreferenceObject ultra_pincode_pref_;
     esphome::ESPPreferenceObject is_ultra_pref_;
@@ -672,6 +707,7 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
 
     std::string device_name_;       //The name to be displayed for this authorization and used for storing preferences
     uint32_t device_id_;            //The ID of the Nuki App, Nuki Bridge or Nuki Fob to be authorized.
+    std::string pairing_name_;      //Overrides device_name_ as the authorization name when set
 
     //Keyturner Pairing Service
     const esphome::esp32_ble_tracker::ESPBTUUID pairing_service_uuid_;
@@ -700,6 +736,8 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     unsigned char remote_public_key_[32] = {0x00};
     unsigned char challenge_nonce_k_[32] = {0x00};
     unsigned char authorization_id_[4] = {0x00};
+    // The lock's own UUID, as sent in the AuthorizationId message during pairing.
+    unsigned char lock_uuid_[16] = {0x00};
     unsigned char my_public_key_[32] = {0x00};
     unsigned char my_private_key_[32] = {0x00};
     uint16_t pin_code_ = 0000;
@@ -732,6 +770,22 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     bool fingerprint_request_started_ = false;
     esphome::FixedVector<AuthorizationEntry> list_of_authorization_entries_;
     AuthorizationIdType authorization_id_type_ = AuthorizationIdType::Bridge;
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+    bool relay_active_{false};
+    // The payload waits in relay_data_ for the connection to be up and subscribed
+    bool relay_pending_write_{false};
+    std::vector<uint8_t> relay_data_;
+    uint32_t relay_start_time_{0};
+    // Set once the lock answered; further indications are forwarded until it is quiet
+    // for RELAY_QUIET_MS (one app command can produce several: accepted, states, complete).
+    bool relay_answered_{false};
+    uint32_t relay_last_rx_{0};
+    uint32_t relay_linger_until_{0};
+    RelayCallback relay_callback_{nullptr};
+    void write_pending_relay_();
+    void end_relay_();
+#endif
 };
 
 // Template method definitions below (formerly NukiBle.hpp, merged in as part of consolidating

@@ -37,6 +37,9 @@
 #include "nuki_ble_constants.h"
 
 #include "nuki_lock_utils.h"
+#ifdef USE_NUKI_LOCK_BRIDGE
+#include "nuki_bridge.h"
+#endif
 
 namespace esphome::nuki_lock {
 
@@ -271,6 +274,27 @@ class NukiLockComponent :
         Config* get_nuki_lock_config() { return &this->nuki_lock_config_; }
         AdvancedConfig* get_nuki_lock_advanced_config() { return &this->nuki_lock_advanced_config_; }
 
+#ifdef USE_NUKI_LOCK_BRIDGE
+        // ── Bridge Integration ──
+        uint32_t get_lock_nuki_id() const { return this->nuki_lock_config_.nukiId; }
+        // A request of the app, relayed by the bridge, takes the single command slot like
+        // one of our own operations: it starts only when none of ours is in flight (and its
+        // cooldown is over), and loop() starts none of ours while relay_active().
+        bool can_relay() {
+            return this->nuki_lock_.is_paired_with_lock() && !this->pairing_mode_ && !this->nuki_op_active_ &&
+                   this->nuki_lock_.can_start_relay() &&
+                   millis() - this->last_command_executed_time_ >= this->command_cooldown_millis;
+        }
+        bool relay_active() const { return this->nuki_lock_.relay_active(); }
+        bool execute_relay_command(const uint8_t *data, size_t len, NukiBle::RelayCallback callback) {
+            return this->nuki_lock_.start_relay(data, len, std::move(callback));
+        }
+        void set_bridge(NukiBridge *bridge) { this->bridge_ = bridge; }
+        void reset_bridge_registration() {
+            if (this->bridge_ != nullptr) this->bridge_->reset_registration();
+        }
+#endif
+
         // Queues a Nuki command (typically a `nuki_lock_.setXxx(...)` call) to run on the
         // single in-flight Nuki BLE command slot. `command` is called repeatedly, once per
         // loop() tick, until it returns something other than CmdResult::Working; a non-
@@ -460,6 +484,9 @@ class NukiLockComponent :
         uint32_t door_report_accepted_at_{0};
         uint32_t door_report_failing_since_{0};
         LockState last_lock_state_{LockState::Undefined};
+#ifdef USE_NUKI_LOCK_BRIDGE
+        NukiBridge *bridge_{nullptr};
+#endif
 
         // Action flags
         bool open_latch_{false};
@@ -522,6 +549,15 @@ class NukiLockRequestCalibrationButton : public button::Button, public Parented<
     protected:
         void press_action() override;
 };
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+class NukiLockResetBridgeRegistrationButton : public button::Button, public Parented<NukiLockComponent> {
+    public:
+        NukiLockResetBridgeRegistrationButton() = default;
+    protected:
+        void press_action() override;
+};
+#endif
 #endif
 
 #ifdef USE_SELECT
