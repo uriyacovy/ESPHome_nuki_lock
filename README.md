@@ -20,6 +20,7 @@ Turn an ESP32 into a local Bluetooth bridge for Nuki Smart Locks (1st–5th Gen,
 - [Configuration Options](#%EF%B8%8F-configuration-options)
 - [Door Sensor Emulation](#-door-sensor-emulation)
 - [Hybrid Mode (Official MQTT + BLE)](#-hybrid-mode-official-mqtt--ble)
+- [Cloud Bridge (Experimental)](#-cloud-bridge-experimental)
 - [Event Logs](#-event-logs)
 - [Home Assistant Actions](#-home-assistant-actions)
 - [ESPHome Automations](#-esphome-automations)
@@ -395,6 +396,7 @@ Recommendation: 1st–4th Gen without official bridge → **bridge**. Ultra / 5t
 | `config_cache_ttl` | Changing a setting reuses lock settings read within this time instead of reading them again (fewer BLE round-trips, but can overwrite a change made in the Nuki app in that window). `0s` always reads fresh. | `1min` |
 | `door_sensor_input` | Binary sensor whose state (`true` = open) is reported to the lock, see [door sensor emulation](#-door-sensor-emulation) | — |
 | `hybrid_mode` | [Hybrid mode](#-hybrid-mode-official-mqtt--ble) | — |
+| `bridge` | [Cloud bridge](#-cloud-bridge-experimental) (experimental) | — |
 | `debug` | Extra debug logging, see [Troubleshooting](#%EF%B8%8F-troubleshooting) | all off |
 
 ---
@@ -481,6 +483,54 @@ This matters most when paired as app (always the case for Ultra / 5th Gen / Go /
 
 > [!TIP]
 > Use a tool like MQTT Explorer to watch the `nuki/` topics. If nothing shows up there, the problem is the lock's MQTT setup, not ESPHome.
+
+---
+
+# 🌉 Cloud Bridge (Experimental)
+
+The component can stand in for a Nuki Bridge: it registers with the Nuki cloud and relays the Nuki app's commands to the lock over BLE, so the app reaches the lock when you are away from home. The commands stay encrypted between the app and the lock; the ESP32 only passes them on.
+
+> [!WARNING]
+> This is experimental and not all paths were tested. It talks to the Nuki cloud the way a Nuki Bridge does. Nuki does not document that interface and can change it at any time.
+
+**Requirements**
+
+- `pairing_as_app: false`. The lock has to be paired as a bridge, so this is not for locks that can only be paired as app (Ultra / 5th Gen / Go / Pro).
+- Internet access for the ESP32. The bridge keeps a TLS connection to `sse<N>-bridge.nuki.io` open.
+- Flash space: the websocket client, TLS and the certificate bundle are only built in when `bridge:` is configured.
+
+**Setup**
+
+1. Add `bridge:` to your configuration and flash:
+   ```yaml
+   lock:
+     - platform: nuki_lock
+       name: Nuki Lock
+       pairing_as_app: false
+       bridge:
+         cloud_status:           # optional
+           name: "Nuki Bridge Cloud Status"
+   ```
+2. Wait until the bridge is registered: on first boot it creates its own token, and the Nuki cloud assigns it a bridge id. The log shows `Bridge ID confirmed & saved`, and `cloud_status` reaches `registered`.
+3. Pair the lock (see [Pairing](#-pairing)). The lock gets to know the ESP32 under the bridge id, so the order matters: pairing mode waits until the bridge is registered.
+
+> [!IMPORTANT]
+> **Already paired?** A pairing from before `bridge:` was added does not work with the cloud: the lock knows the ESP32 under another id, and the lock's UUID, which the cloud asks for, is only sent while pairing. The log says so. Unpair the lock and pair it again after step 2.
+
+While the app talks to the lock through the bridge, the component's own commands and polls wait, and the other way round: the lock handles one command at a time.
+
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `ws_token` | Token of an existing bridge registration. Only together with `host_index`. Keep it in `secrets.yaml`, it is the bridge's credential for the cloud. | created on first boot |
+| `host_index` | Number `N` of the cloud host `sse<N>-bridge.nuki.io` of that registration | chosen on first boot |
+| `bridge_id` | Bridge id the cloud assigned to `ws_token`. Without it, the id stored on the device is used, or a new one is requested. | — |
+| `nuki_id` | Nuki ID of the lock, used until the component has read it from the lock | read from the lock |
+| `device_type` | Device type reported to the cloud if the lock doesn't tell | `4` |
+| `cloud_status` | Text sensor: `disconnected`, `connecting`, `connected`, `identified`, `registered` or `error` | — |
+| `cloud_event` | Event entity: `connected`, `disconnected`, `bridge_id_received`, `keyturner_request`, `keyturner_response`, `keyturner_event`, `error` | — |
+| `reset_registration` | Button: throw away the token and bridge id and register as a new bridge. The lock has to be unpaired and paired again afterwards. | — |
+
+The token and the bridge id are stored on the device. Normally none of `ws_token`, `host_index` and `bridge_id` is needed; they are for moving a registration to another ESP32.
 
 ---
 
@@ -736,11 +786,6 @@ All entities are optional, add the ones you need under the `lock:` block with a 
 | `single_locked_position_offset` | Number | Calibration: single locked position offset |
 | `unlocked_to_locked_transition_offset` | Number | Calibration: unlocked to locked transition offset |
 | `request_calibration` | Button | Start a calibration |
-
----
-
-# 🌉 Cloud Bridge (Experimental)
-The component can stand in for a Nuki Bridge: it registers with the Nuki cloud and relays app commands to the lock over BLE, so the Nuki app works away from home. Not all paths were fully tested.
 
 ---
 

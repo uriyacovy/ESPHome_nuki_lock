@@ -1,0 +1,48 @@
+esphome:
+  name: test-nuki-bridge
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+# Throwaway credentials for build tests only
+wifi:
+  ssid: "test"
+  password: "test1234"
+
+api:
+  custom_services: true
+  homeassistant_services: true
+  reboot_timeout: 0s
+
+logger:
+  level: DEBUG
+
+external_components:
+  - source:
+      type: local
+      path: "../components/"
+
+lock:
+  - platform: nuki_lock
+    name: Nuki Lock
+    pairing_as_app: false
+    security_pin: 1234
+
+    bridge:
+      cloud_status:
+        name: "Nuki Bridge Cloud Status"
+      cloud_event:
+        name: "Nuki Bridge Cloud Event"
+      reset_registration:
+        name: "Nuki Bridge Reset Registration"
+
+    battery_level:
+      name: "Nuki Battery Level"
+    door_sensor_state:
+      name: "Nuki Door Sensor: State"
+    pairing_mode:
+      name: "Nuki Pairing Mode"
+    unpair:
+      name: "Nuki Unpair"

@@ -14,6 +14,7 @@
 #include "nuki_ble_constants.h"
 #include "nuki_accessories.h"
 
+#include "esphome/core/defines.h"
 #include "esphome/core/preferences.h"
 #include "esphome/core/helpers.h"
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
@@ -243,23 +244,31 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
      */
     void get_authorization_entries(std::vector<AuthorizationEntry>* requestedAuthorizationEntries);
 
+#ifdef USE_NUKI_LOCK_BRIDGE
     /**
      * @brief Relay an end-to-end encrypted payload directly to the lock's USDIO characteristic
+     *
+     * The lock answers a relayed request like one of our own commands, on the same
+     * connection. The caller must not start one while one of our own commands is running,
+     * and none of ours may start while relay_active().
+     *
+     * @return false if it could not be sent (the callback is not called then)
      */
-    // Called with each lock indication (ok, data); then once with (true, nullptr, 0) when the
+    // Called with each lock indication (true, data); then once with (true, nullptr, 0) when the
     // lock has gone quiet, or (false, nullptr, 0) if it never answered.
     using RelayCallback = std::function<void(bool ok, const uint8_t *resp, size_t resplen)>;
-    // True while a relay is running or lingering after one, so our own polls stay off the
-    // link while the app may still send follow-up requests.
-    bool is_relay_busy() const;
+    bool start_relay(const uint8_t *data, size_t len, RelayCallback callback);
+    // A relayed request is on the link: waiting for the lock's answer, or for the lock to
+    // go quiet after it.
+    bool relay_active() const { return this->relay_active_; }
     // A relay that already got its answer is only waiting for trailing indications, so a
     // new request may take over the link.
     bool can_start_relay() const { return !this->relay_active_ || this->relay_answered_; }
-    // A relayed request is waiting for the lock's answer (linger not included).
-    bool relay_in_progress() const { return this->relay_active_ && !this->relay_answered_; }
-    uint32_t get_command_timeout() const { return this->command_timeout_duration_; }
-    bool start_relay(const uint8_t *data, size_t len, RelayCallback callback);
+    // True while a relay is active or lingering after one, so our own polls stay off the
+    // link while the app may still send follow-up requests.
+    bool is_relay_busy() const;
     void check_relay_timeout();
+#endif
     /**
      * @brief Sends a new authorization entry to the lock via BLE
      *
@@ -762,7 +771,9 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     esphome::FixedVector<AuthorizationEntry> list_of_authorization_entries_;
     AuthorizationIdType authorization_id_type_ = AuthorizationIdType::Bridge;
 
+#ifdef USE_NUKI_LOCK_BRIDGE
     bool relay_active_{false};
+    // The payload waits in relay_data_ for the connection to be up and subscribed
     bool relay_pending_write_{false};
     std::vector<uint8_t> relay_data_;
     uint32_t relay_start_time_{0};
@@ -772,6 +783,9 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     uint32_t relay_last_rx_{0};
     uint32_t relay_linger_until_{0};
     RelayCallback relay_callback_{nullptr};
+    void write_pending_relay_();
+    void end_relay_();
+#endif
 };
 
 // Template method definitions below (formerly NukiBle.hpp, merged in as part of consolidating

@@ -1,13 +1,13 @@
 #include "nuki_bridge.h"
+
+#ifdef USE_NUKI_LOCK_BRIDGE
+
 #include "nuki_lock.h"
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/alloc_helpers.h"
-#include "esphome/core/application.h"
 #include "esphome/components/network/util.h"
 
-#include <esp_websocket_client.h>
-#include <esp_tls.h>
 #include <esp_crt_bundle.h>
 #include <esp_random.h>
 #include <sys/time.h>
@@ -20,42 +20,8 @@ namespace esphome::nuki_lock {
 
 static const char *const TAG = "nuki_bridge";
 
-// ═══════════════════════════════════════════════════════════════
-//  Minimal JSON helpers
-// ═══════════════════════════════════════════════════════════════
-
-static std::string json_string_field(const std::string &json, const char *key) {
-  char pat[64];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  auto pos = json.find(pat);
-  if (pos == std::string::npos) return {};
-  pos = json.find(':', pos);
-  if (pos == std::string::npos) return {};
-  pos = json.find('"', pos + 1);
-  if (pos == std::string::npos) return {};
-  auto end = json.find('"', pos + 1);
-  if (end == std::string::npos) return {};
-  return json.substr(pos + 1, end - pos - 1);
-}
-
-static int64_t json_int_field(const std::string &json, const char *key, int64_t def = -1) {
-  char pat[64];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  auto pos = json.find(pat);
-  if (pos == std::string::npos) return def;
-  pos = json.find(':', pos);
-  if (pos == std::string::npos) return def;
-  pos++;
-  while (pos < json.size() && json[pos] == ' ') pos++;
-  char *end;
-  long long val = strtoll(json.c_str() + pos, &end, 10);
-  if (end == json.c_str() + pos) return def;
-  return val;
-}
-
-static std::string json_payload_field(const std::string &json) {
-  return json_string_field(json, "payload");
-}
+// Requests the cloud may queue up while the lock is busy; more than that is answered with an error
+static const size_t RELAY_QUEUE_MAX = 8;
 
 // ═══════════════════════════════════════════════════════════════
 //  Constructor & Lifecycle
@@ -65,17 +31,16 @@ NukiBridge::NukiBridge(NukiLockComponent *parent, const std::string &preference_
     : parent_(parent), preference_prefix_(preference_prefix) {}
 
 void NukiBridge::setup() {
-  bool yaml_token_provided = !this->ws_token_.empty();
+  bool from_yaml = !this->ws_token_.empty();
   this->load_credentials();
 
-  if (yaml_token_provided) {
+  if (from_yaml) {
     ESP_LOGI(TAG, "Using credentials from YAML configuration");
-    this->save_credentials();
   } else if (this->has_credentials()) {
     ESP_LOGI(TAG, "Cloud credentials present (host_index=%u, bridge_id=%" PRIu32 ")",
              this->host_index_, this->bridge_id_);
   } else {
-    ESP_LOGI(TAG, "No credentials — generating autonomous bridge token");
+    ESP_LOGI(TAG, "No credentials, registering as a new bridge");
     this->generate_autonomous_token();
   }
   this->set_cloud_state(BridgeCloudState::Disconnected);
@@ -92,21 +57,22 @@ void NukiBridge::loop() {
       ev = std::move(this->ws_events_.front());
       this->ws_events_.pop_front();
     }
-    this->handle_ws_event_(ev);
+    this->handle_ws_event(ev);
   }
 
-  // Cloud connection reconnection logic
-  if (this->has_credentials() && this->cloud_state_ == BridgeCloudState::Disconnected) {
+  // (Re)connect, also after an error. Every attempt doubles the wait before the next one;
+  // a session that got ready resets it.
+  bool down = this->cloud_state_ == BridgeCloudState::Disconnected || this->cloud_state_ == BridgeCloudState::Error;
+  if (down && this->has_credentials() && network::is_connected()) {
     uint32_t now = millis();
-    if (now - this->last_reconnect_ms_ >= this->reconnect_interval_ms_) {
+    if (!this->connect_attempted_ || now - this->last_reconnect_ms_ >= this->reconnect_interval_ms_) {
+      this->connect_attempted_ = true;
       this->last_reconnect_ms_ = now;
+      this->reconnect_interval_ms_ = std::min(this->reconnect_interval_ms_ * 2, RECONNECT_INTERVAL_MAX_MS);
       this->cloud_connect();
     }
   }
 
-  this->check_lock_firmware();
-
-  // Relay queue pruning and processing
   this->relay_prune_queue();
   this->relay_process_queue();
 }
@@ -116,7 +82,11 @@ void NukiBridge::dump_config() {
   ESP_LOGCONFIG(TAG, "  Host: sse%u-bridge.nuki.io", this->host_index_);
   ESP_LOGCONFIG(TAG, "  Bridge ID: %" PRIu32, this->bridge_id_);
   ESP_LOGCONFIG(TAG, "  Token: %s", this->ws_token_.empty() ? "(none)" : "(set)");
-  ESP_LOGCONFIG(TAG, "  Cloud state: %s", this->cloud_state_name(this->cloud_state_).c_str());
+  ESP_LOGCONFIG(TAG, "  Cloud state: %s", cloud_state_name(this->cloud_state_));
+  char uuid[37];
+  if (this->parent_->is_paired() && !this->parent_->get_nuki_lock()->get_lock_uuid(uuid, sizeof(uuid))) {
+    ESP_LOGW(TAG, "  The lock was paired without the bridge: unpair it and pair it again");
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -154,8 +124,7 @@ void NukiBridge::cloud_connect() {
 
   this->ws_client_ = esp_websocket_client_init(&cfg);
   if (!this->ws_client_) {
-    ESP_LOGE(TAG, "Failed to init WebSocket client");
-    this->set_cloud_state(BridgeCloudState::Error);
+    this->cloud_error("Failed to init WebSocket client");
     return;
   }
 
@@ -163,10 +132,9 @@ void NukiBridge::cloud_connect() {
   this->set_cloud_state(BridgeCloudState::Connecting);
 
   if (esp_websocket_client_start(this->ws_client_) != ESP_OK) {
-    ESP_LOGE(TAG, "Failed to start WebSocket client");
     esp_websocket_client_destroy(this->ws_client_);
     this->ws_client_ = nullptr;
-    this->set_cloud_state(BridgeCloudState::Error);
+    this->cloud_error("Failed to start WebSocket client");
   }
 }
 
@@ -176,16 +144,32 @@ void NukiBridge::cloud_disconnect() {
     esp_websocket_client_destroy(this->ws_client_);
     this->ws_client_ = nullptr;
   }
+  {
+    // Nothing of the old connection may be handled after this
+    std::lock_guard<std::mutex> lock(this->ws_events_mutex_);
+    this->ws_events_.clear();
+  }
+  this->relay_queue_.clear();
+  this->lock_announced_ = false;
   this->set_cloud_state(BridgeCloudState::Disconnected);
 }
 
-void NukiBridge::cloud_send(const std::string &json) {
+void NukiBridge::cloud_send(const json::json_build_t &build) {
   if (!this->ws_client_ || !esp_websocket_client_is_connected(this->ws_client_)) {
-    ESP_LOGW(TAG, "Cannot send — WebSocket not connected");
+    ESP_LOGD(TAG, "Cannot send, WebSocket not connected");
     return;
   }
-  ESP_LOGD(TAG, ">>> %s", json.c_str());
-  esp_websocket_client_send_text(this->ws_client_, json.c_str(), json.size(), pdMS_TO_TICKS(1000));
+  auto message = json::build_json(build);
+  ESP_LOGD(TAG, ">>> %s", message.c_str());
+  esp_websocket_client_send_text(this->ws_client_, message.c_str(), message.size(), pdMS_TO_TICKS(1000));
+}
+
+// The connection is of no use anymore. loop() opens a new one after the reconnect interval.
+void NukiBridge::cloud_error(const char *reason) {
+  ESP_LOGE(TAG, "%s, next attempt in %" PRIu32 "s", reason, this->reconnect_interval_ms_ / 1000);
+  this->lock_announced_ = false;
+  this->set_cloud_state(BridgeCloudState::Error);
+  this->fire_event("error");
 }
 
 void NukiBridge::ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data) {
@@ -231,7 +215,7 @@ void NukiBridge::ws_event_handler(void *arg, esp_event_base_t base, int32_t even
   self->ws_events_.push_back(std::move(ev));
 }
 
-void NukiBridge::handle_ws_event_(const WsEvent &ev) {
+void NukiBridge::handle_ws_event(const WsEvent &ev) {
   switch (ev.id) {
     case WEBSOCKET_EVENT_CONNECTED:
       this->on_ws_connected();
@@ -241,11 +225,11 @@ void NukiBridge::handle_ws_event_(const WsEvent &ev) {
       break;
     case WEBSOCKET_EVENT_DATA:
       if (ev.op_code == 1 && !ev.data.empty()) {
-        this->on_ws_data(ev.data.data(), ev.data.size());
+        this->on_ws_data(ev.data);
       } else if (ev.op_code == 2 && !ev.data.empty()) {
         ESP_LOGW(TAG, "Binary frame (%u bytes): %s", (unsigned) ev.data.size(),
                  format_hex_pretty((const uint8_t *) ev.data.data(), std::min<size_t>(ev.data.size(), 64)).c_str());
-        this->on_ws_data(ev.data.data(), ev.data.size());
+        this->on_ws_data(ev.data);
       } else if (ev.op_code == 8) {
         int code = ev.data.size() >= 2 ? (((uint8_t) ev.data[0]) << 8) | (uint8_t) ev.data[1] : -1;
         std::string reason = ev.data.size() > 2 ? ev.data.substr(2) : "";
@@ -257,7 +241,7 @@ void NukiBridge::handle_ws_event_(const WsEvent &ev) {
     case WEBSOCKET_EVENT_ERROR:
       ESP_LOGW(TAG, "WS error: type=%d handshake_status=%d tls=0x%x sock_errno=%d", ev.error_type,
                ev.handshake_status, ev.tls_err, ev.sock_errno);
-      this->on_ws_error();
+      this->cloud_error("Cloud WebSocket error");
       break;
     default:
       break;
@@ -267,7 +251,6 @@ void NukiBridge::handle_ws_event_(const WsEvent &ev) {
 void NukiBridge::on_ws_connected() {
   ESP_LOGI(TAG, "Cloud WebSocket connected");
   this->set_cloud_state(BridgeCloudState::Connected);
-  this->last_pong_ms_ = millis();
   this->fire_event("connected");
   // The server mints a fresh bridgeId for every BridgeIdRequest, so only ask when we
   // have none; an existing id (from YAML or NVS) must be kept, not replaced.
@@ -282,60 +265,72 @@ void NukiBridge::on_ws_connected() {
 
 void NukiBridge::on_ws_disconnected() {
   ESP_LOGW(TAG, "Cloud WebSocket disconnected");
+  // The answers to these could not be sent anymore
+  this->relay_queue_.clear();
+  this->lock_announced_ = false;
   this->set_cloud_state(BridgeCloudState::Disconnected);
   this->fire_event("disconnected");
-  if (this->reconnect_interval_ms_ < 60000) {
-    this->reconnect_interval_ms_ *= 2;
-  }
 }
 
-void NukiBridge::on_ws_error() {
-  ESP_LOGE(TAG, "Cloud WebSocket error");
-  this->set_cloud_state(BridgeCloudState::Error);
-  this->fire_event("error");
-}
+void NukiBridge::on_ws_data(const std::string &data) {
+  ESP_LOGD(TAG, "<<< %s", data.c_str());
 
-void NukiBridge::on_ws_data(const char *data, int len) {
-  std::string json(data, len);
-  ESP_LOGD(TAG, "<<< %s", json.c_str());
-
-  auto name = json_string_field(json, "name");
-  if (name.empty()) {
-    ESP_LOGW(TAG, "Cloud message missing 'name'");
-    return;
-  }
-
-  if (name == "BridgeIdResponse") {
-    this->handle_bridge_id_response(json);
-  } else if (name == "PushNukisResponse") {
-    this->handle_push_nukis_response(json);
-  } else if (name == "KeyturnerRequest") {
-    this->handle_keyturner_request(json);
-  } else if (name == "KeyturnerEventResponse") {
-    ESP_LOGD(TAG, "KeyturnerEventResponse received");
-  } else if (name == "GetTimeResponse") {
-    ESP_LOGD(TAG, "GetTimeResponse received");
-  } else if (name == "GetTimeRequest") {
-    this->handle_get_time_request(json);
-  } else if (name.find("Firmware") != std::string::npos) {
-    this->handle_firmware_message(json);
-  } else {
-    ESP_LOGD(TAG, "Unhandled cloud message: %s", name.c_str());
+  bool parsed = json::parse_json(data, [this](JsonObject msg) -> bool {
+    const char *name = msg["name"] | "";
+    if (strcmp(name, "BridgeIdResponse") == 0) {
+      this->handle_bridge_id_response(msg);
+    } else if (strcmp(name, "PushNukisResponse") == 0) {
+      this->handle_push_nukis_response(msg);
+    } else if (strcmp(name, "KeyturnerRequest") == 0) {
+      this->handle_keyturner_request(msg);
+    } else if (strcmp(name, "GetTimeRequest") == 0) {
+      this->handle_get_time_request(msg);
+    } else if (strcmp(name, "KeyturnerEventResponse") == 0 || strcmp(name, "GetTimeResponse") == 0) {
+      ESP_LOGD(TAG, "%s received", name);
+    } else if (name[0] == '\0') {
+      ESP_LOGW(TAG, "Cloud message missing 'name'");
+    } else {
+      ESP_LOGD(TAG, "Unhandled cloud message: %s", name);
+    }
+    return true;
+  });
+  if (!parsed) {
+    ESP_LOGW(TAG, "Cloud message is not a JSON object");
   }
 }
 
 void NukiBridge::send_bridge_id_request() {
-  this->cloud_send("{\"name\":\"BridgeIdRequest\"}");
+  this->cloud_send([](JsonObject root) { root["name"] = "BridgeIdRequest"; });
+}
+
+uint32_t NukiBridge::lock_nuki_id() const {
+  uint32_t id = this->parent_->get_lock_nuki_id();
+  return id != 0 ? id : this->nuki_id_;
+}
+
+uint32_t NukiBridge::lock_device_type() const {
+  uint8_t type = this->parent_->get_nuki_lock_config()->deviceType;
+  return type != 255 ? type : this->device_type_;
+}
+
+void NukiBridge::announce_lock() {
+  if (this->cloud_state_ == BridgeCloudState::Identified || this->cloud_state_ == BridgeCloudState::Ready) {
+    this->send_push_nukis_request();
+  }
 }
 
 void NukiBridge::send_push_nukis_request() {
-  uint32_t lock_id = (this->parent_ && this->parent_->get_lock_nuki_id() != 0)
-                         ? this->parent_->get_lock_nuki_id()
-                         : this->nuki_id_;
-  uint32_t dev_type = this->device_type_;
-  if (this->parent_ && this->parent_->get_nuki_lock_config() &&
-      this->parent_->get_nuki_lock_config()->deviceType != 255) {
-    dev_type = this->parent_->get_nuki_lock_config()->deviceType;
+  // The cloud needs the lock's UUID, which the lock only sends while pairing. A pairing
+  // from before the bridge was added doesn't have it (and used another id and name than
+  // the cloud expects of this bridge), so that lock isn't announced.
+  uint32_t lock_id = this->lock_nuki_id();
+  char uuid[37];
+  bool paired = this->parent_->is_paired();
+  bool has_uuid = this->parent_->get_nuki_lock()->get_lock_uuid(uuid, sizeof(uuid));
+  bool announce = paired && has_uuid && lock_id != 0;
+  if (paired && !has_uuid && !this->repair_warning_logged_) {
+    this->repair_warning_logged_ = true;
+    ESP_LOGW(TAG, "The lock was paired without the bridge, the Nuki cloud can't use it: unpair it and pair it again");
   }
 
   // Same shape as a real Bridge v2: {"deviceType","nukiId","uuid","rssi"} per lock,
@@ -348,50 +343,48 @@ void NukiBridge::send_push_nukis_request() {
     }
   }
 
-  char nuki[160] = "";
-  if (lock_id != 0) {
-    int rssi = 0;
-    char uuid[37];
-    bool has_uuid = false;
-    if (this->parent_) {
-      rssi = this->parent_->get_nuki_lock()->get_rssi();
-      has_uuid = this->parent_->get_nuki_lock()->get_lock_uuid(uuid, sizeof(uuid));
+  this->cloud_send([&](JsonObject root) {
+    root["name"] = "PushNukisRequest";
+    JsonArray nukis = root["nukis"].to<JsonArray>();
+    if (announce) {
+      JsonObject nuki = nukis.add<JsonObject>();
+      nuki["deviceType"] = this->lock_device_type();
+      nuki["nukiId"] = lock_id;
+      nuki["uuid"] = uuid;
+      nuki["rssi"] = this->parent_->get_nuki_lock()->get_rssi();
     }
-    // The cloud drops the socket when "uuid" is missing. The lock only sends its UUID
-    // while pairing, so a pairing made before it was stored gets a placeholder.
-    if (!has_uuid) {
-      strcpy(uuid, "00000000-0000-0000-0000-000000000000");
-    }
-    snprintf(nuki, sizeof(nuki),
-             "{\"deviceType\":%" PRIu32 ",\"nukiId\":%" PRIu32 ",\"uuid\":\"%s\",\"rssi\":%d}",
-             dev_type, lock_id, uuid, rssi);
-  }
-
-  char buf[320];
-  snprintf(buf, sizeof(buf),
-           "{\"name\":\"PushNukisRequest\",\"nukis\":[%s],\"ip\":\"%s\",\"port\":8080}",
-           nuki, ip);
-  this->cloud_send(buf);
+    root["ip"] = ip;
+    root["port"] = 8080;
+  });
+  this->lock_announced_ = announce;
 }
 
 void NukiBridge::send_get_time_request() {
-  this->cloud_send("{\"name\":\"GetTimeRequest\"}");
+  this->cloud_send([](JsonObject root) { root["name"] = "GetTimeRequest"; });
 }
 
-void NukiBridge::handle_bridge_id_response(const std::string &json) {
-  auto err = json_int_field(json, "errorCode", -1);
+void NukiBridge::handle_bridge_id_response(JsonObject msg) {
+  int err = msg["errorCode"] | -1;
   if (err != 0) {
-    ESP_LOGE(TAG, "BridgeIdResponse errorCode=%" PRId64, err);
-    this->set_cloud_state(BridgeCloudState::Error);
+    ESP_LOGE(TAG, "BridgeIdResponse errorCode=%d", err);
+    this->cloud_error("The cloud did not assign a bridge id");
     return;
   }
-  auto bid = json_int_field(json, "bridgeId", 0);
-  if (bid > 0 && this->bridge_id_ != 0 && (uint32_t) bid != this->bridge_id_) {
+  uint32_t bid = msg["bridgeId"] | (uint32_t) 0;
+  if (bid != 0 && this->bridge_id_ != 0 && bid != this->bridge_id_) {
     ESP_LOGW(TAG, "Ignoring new bridgeId from cloud; keeping the configured one");
-  } else if (bid > 0) {
-    this->bridge_id_ = (uint32_t) bid;
+  } else if (bid != 0 && this->bridge_id_ == 0) {
+    this->bridge_id_ = bid;
     this->save_credentials();
     ESP_LOGI(TAG, "Bridge ID confirmed & saved to NVS: %" PRIu32, this->bridge_id_);
+    if (this->parent_->is_paired()) {
+      // The lock knows us under another id than the one the cloud just assigned
+      ESP_LOGW(TAG, "The lock was paired before the bridge was registered: unpair it and pair it again");
+    }
+  }
+  if (this->bridge_id_ == 0) {
+    this->cloud_error("BridgeIdResponse without a bridge id");
+    return;
   }
   this->set_cloud_state(BridgeCloudState::Identified);
   this->fire_event("bridge_id_received");
@@ -399,117 +392,87 @@ void NukiBridge::handle_bridge_id_response(const std::string &json) {
   this->send_get_time_request();
 }
 
-void NukiBridge::handle_push_nukis_response(const std::string &json) {
-  auto err = json_int_field(json, "errorCode", -1);
+void NukiBridge::handle_push_nukis_response(JsonObject msg) {
+  int err = msg["errorCode"] | -1;
   if (err != 0) {
-    ESP_LOGE(TAG, "PushNukisResponse errorCode=%" PRId64, err);
-    this->set_cloud_state(BridgeCloudState::Error);
+    ESP_LOGE(TAG, "PushNukisResponse errorCode=%d", err);
+    this->cloud_error("The cloud did not accept the lock list");
     return;
   }
-  ESP_LOGI(TAG, "Nuki Bridge cloud session ready");
-  this->reconnect_interval_ms_ = 5000;
+  if (this->cloud_state_ != BridgeCloudState::Ready) {
+    ESP_LOGI(TAG, "Nuki Bridge cloud session ready");
+  }
+  this->reconnect_interval_ms_ = RECONNECT_INTERVAL_MIN_MS;
   this->set_cloud_state(BridgeCloudState::Ready);
   // Tell the cloud the lock is reachable; otherwise it stays offline after an outage
   // until the lock's state happens to change.
   this->send_keyturner_event();
 }
 
-void NukiBridge::handle_keyturner_request(const std::string &json) {
+void NukiBridge::handle_keyturner_request(JsonObject msg) {
   ESP_LOGI(TAG, "KeyturnerRequest received from cloud");
   this->fire_event("keyturner_request");
 
-  // The cloud sends base64; JSON may escape '/' as "\/".
-  auto payload_b64 = json_payload_field(json);
-  payload_b64.erase(std::remove(payload_b64.begin(), payload_b64.end(), '\\'), payload_b64.end());
-  auto app_id = (uint32_t) json_int_field(json, "appId", 0);
-  auto correlation = json_string_field(json, "correlationId");
-  auto characteristic = json_string_field(json, "characteristic");
-  auto nuki_id = (uint32_t) json_int_field(json, "nukiId", 0);
-  auto device_type = (uint32_t) json_int_field(json, "deviceType", 4);
-  auto ttl = (uint32_t) json_int_field(json, "ttl", 0);
+  BridgeRelayTarget target;
+  target.app_id = msg["appId"] | (uint32_t) 0;
+  target.nuki_id = msg["nukiId"] | (uint32_t) 0;
+  target.device_type = msg["deviceType"] | (uint32_t) 4;
+  const char *payload = msg["payload"] | "";
+  const char *characteristic = msg["characteristic"] | "usdio";
 
-  if (payload_b64.empty()) {
-    ESP_LOGW(TAG, "KeyturnerRequest with empty payload");
-    this->relay_send_error("PAYLOAD_EMPTY");
+  if (payload[0] == '\0') {
+    this->relay_send_error(target, "empty payload");
+    return;
+  }
+  if (strcmp(characteristic, "usdio") != 0) {
+    // Everything is written to the lock's USDIO characteristic, where only encrypted
+    // commands belong
+    ESP_LOGW(TAG, "KeyturnerRequest for characteristic '%s'", characteristic);
+    this->relay_send_error(target, "unsupported characteristic");
+    return;
+  }
+  if (this->relay_queue_.size() >= RELAY_QUEUE_MAX) {
+    this->relay_send_error(target, "queue full");
     return;
   }
 
-  if (characteristic.empty()) characteristic = "usdio";
-
   BridgeRelayRequest req;
-  req.payload = payload_b64;
-  req.app_id = app_id;
-  req.correlation_id = correlation;
-  req.characteristic = characteristic;
-  req.nuki_id = nuki_id;
-  req.device_type = device_type;
-  req.ttl = ttl;
+  req.payload = payload;
+  req.target = target;
+  req.ttl = msg["ttl"] | (uint32_t) 0;
   req.received_ms = millis();
   this->relay_queue_.push_back(std::move(req));
 
   ESP_LOGD(TAG, "Queued relay request (queue=%u)", (unsigned) this->relay_queue_.size());
 }
 
-void NukiBridge::handle_get_time_request(const std::string &json) {
-  auto correlation = json_string_field(json, "correlationId");
-  char buf[128];
+void NukiBridge::handle_get_time_request(JsonObject msg) {
   struct timeval tv;
   gettimeofday(&tv, nullptr);
-  snprintf(buf, sizeof(buf),
-           "{\"name\":\"GetTimeResponse\",\"time\":%" PRId64 ",\"correlationId\":\"%s\"}",
-           (int64_t) tv.tv_sec, correlation.c_str());
-  this->cloud_send(buf);
-}
-
-// Firmware updates are not implemented. The bridge asks the cloud for
-// the lock's latest firmware once a day and only logs the answer; nothing is downloaded.
-void NukiBridge::check_lock_firmware() {
-  if (this->cloud_state_ != BridgeCloudState::Ready || this->parent_ == nullptr) return;
-  uint32_t now = millis();
-  if (this->last_firmware_check_ms_ != 0 && now - this->last_firmware_check_ms_ < FIRMWARE_CHECK_INTERVAL_MS) return;
-  uint32_t lock_id = this->parent_->get_lock_nuki_id();
-  const unsigned char *ver = this->parent_->get_nuki_lock_config()->firmwareVersion;
-  if (lock_id == 0 || (ver[0] == 0 && ver[1] == 0 && ver[2] == 0)) return;  // lock config not read yet
-  this->last_firmware_check_ms_ = now;
-
-  char buf[192];
-  snprintf(buf, sizeof(buf),
-           "{\"name\":\"KeyturnerFirmwareUpdateRequest\",\"nukiId\":%" PRIu32
-           ",\"deviceType\":%u,\"currentVersion\":[%u,%u,%u],\"type\":0}",
-           lock_id, (unsigned) this->device_type_, ver[0], ver[1], ver[2]);
-  this->cloud_send(buf);
-  ESP_LOGI(TAG, "Asked the cloud for lock firmware updates (current %u.%u.%u)", ver[0], ver[1], ver[2]);
-}
-
-void NukiBridge::handle_firmware_message(const std::string &json) {
-  // The reply format is unconfirmed, so log it whole; no reply and no download.
-  if (json.find("\"updateAvailable\":true") != std::string::npos) {
-    ESP_LOGW(TAG, "Firmware update available (not applied): %s", json.c_str());
-  } else {
-    ESP_LOGI(TAG, "Firmware message (no action taken): %s", json.c_str());
-  }
+  this->cloud_send([&](JsonObject root) {
+    root["name"] = "GetTimeResponse";
+    root["time"] = (uint32_t) tv.tv_sec;
+    root["correlationId"] = msg["correlationId"];
+  });
 }
 
 void NukiBridge::send_keyturner_event() {
-  if (this->cloud_state_ != BridgeCloudState::Ready) {
+  if (this->cloud_state_ != BridgeCloudState::Ready || !this->lock_announced_) {
     this->keyturner_event_owed_ = true;
     return;
   }
-  uint32_t lock_id = this->parent_ ? this->parent_->get_lock_nuki_id() : 0;
-  if (lock_id == 0) return;
+  uint32_t lock_id = this->lock_nuki_id();
   // The lock signals one change several times in a row; the cloud only needs to hear once.
   uint32_t now = millis();
   if (this->last_keyturner_event_ms_ != 0 && now - this->last_keyturner_event_ms_ < 1000) return;
-  this->last_keyturner_event_ms_ = now;
+  this->last_keyturner_event_ms_ = now | 1;
   this->keyturner_event_owed_ = false;
 
-  char buf[128];
-  snprintf(buf, sizeof(buf),
-           "{\"name\":\"KeyturnerEventRequest\","
-           "\"nukiId\":%" PRIu32 ","
-           "\"deviceType\":%u}",
-           lock_id, (unsigned) this->device_type_);
-  this->cloud_send(buf);
+  this->cloud_send([&](JsonObject root) {
+    root["name"] = "KeyturnerEventRequest";
+    root["nukiId"] = lock_id;
+    root["deviceType"] = this->lock_device_type();
+  });
   this->fire_event("keyturner_event");
   ESP_LOGI(TAG, "Sent KeyturnerEventRequest for lock %" PRIu32, lock_id);
 }
@@ -535,75 +498,77 @@ void NukiBridge::relay_prune_queue() {
 }
 
 void NukiBridge::relay_process_queue() {
-  if (this->relay_in_flight_) {
-    if (millis() > this->relay_deadline_ms_) {
-      ESP_LOGW(TAG, "Relay deadline exceeded");
-      this->relay_send_error("TIMEOUT");
-      this->relay_in_flight_ = false;
-    }
-    return;
+  // One request at a time: NukiBle reports its answer or, after its timeout, that there was none
+  if (this->relay_waiting_ || this->relay_queue_.empty()) return;
+
+  const BridgeRelayTarget target = this->relay_queue_.front().target;
+  if (this->parent_->relay_active()) {
+    // The last request got its answer, but the lock may still send more for it (one
+    // command produces several: accepted, states, complete). An app sends its next request
+    // only when it has what it waited for, so the same app may go on right away. A request
+    // of another app waits until the lock is quiet, or it would get those answers.
+    if (!(target == this->relay_target_)) return;
+  } else if (!this->parent_->can_relay()) {
+    return;  // one of our own commands is running
   }
-
-  if (this->relay_queue_.empty()) return;
-  if (!this->parent_ || !this->parent_->can_relay()) return;
-
-  this->current_relay_ = this->relay_queue_.front();
-  this->relay_queue_.pop_front();
 
   uint8_t payload[512];
-  size_t len = base64_decode(this->current_relay_.payload, payload, sizeof(payload));
+  size_t len = base64_decode(this->relay_queue_.front().payload, payload, sizeof(payload));
+  this->relay_queue_.pop_front();
   if (len == 0) {
-    this->relay_send_error("INVALID_PAYLOAD");
+    this->relay_send_error(target, "invalid payload");
     return;
   }
 
-  this->relay_in_flight_ = true;
-  // Backstop only: NukiBle reports its own 15s timeout first.
-  this->relay_deadline_ms_ = millis() + 20000;
+  this->relay_waiting_ = true;
+  this->relay_target_ = target;
 
   bool ok = this->parent_->execute_relay_command(
       payload, len,
-      [this](bool success, const uint8_t *res, size_t res_len) {
-        if (success && res != nullptr && res_len > 0) {
+      [this, target](bool success, const uint8_t *res, size_t res_len) {
+        if (res != nullptr && res_len > 0) {
           // Each lock indication goes back as its own KeyturnerResponse.
-          this->relay_send_response(base64_encode(res, res_len), true);
+          this->relay_waiting_ = false;
+          this->relay_send_response(target, res, res_len);
           this->fire_event("keyturner_response");
-          this->relay_in_flight_ = false;
-        } else if (!success && this->relay_in_flight_) {
-          this->relay_send_error("RELAY_FAILED");
-          this->relay_in_flight_ = false;
+        } else if (!success) {
+          this->relay_waiting_ = false;
+          this->relay_send_error(target, "no answer from the lock");
         }
       });
 
   if (!ok) {
-    this->relay_send_error("LINK_BUSY");
-    this->relay_in_flight_ = false;
+    this->relay_waiting_ = false;
+    this->relay_send_error(target, "could not send to the lock");
   }
 }
 
 // Response formats are copied from the Bridge v2 Wi-Fi firmware, which echoes appId and
 // sends no correlationId.
-void NukiBridge::relay_send_response(const std::string &payload_b64, bool success) {
-  char buf[1536];
-  snprintf(buf, sizeof(buf),
-           "{\"name\":\"KeyturnerResponse\",\"deviceType\":%" PRIu32 ",\"nukiId\":%" PRIu32
-           ",\"appId\":%" PRIu32 ",\"payload\":\"%s\",\"characteristic\":\"%s\"}",
-           this->current_relay_.device_type, this->current_relay_.nuki_id, this->current_relay_.app_id,
-           payload_b64.c_str(), this->current_relay_.characteristic.c_str());
-  this->cloud_send(buf);
+void NukiBridge::relay_send_response(const BridgeRelayTarget &target, const uint8_t *data, size_t len) {
+  std::string payload = base64_encode(data, len);
+  this->cloud_send([&](JsonObject root) {
+    root["name"] = "KeyturnerResponse";
+    root["deviceType"] = target.device_type;
+    root["nukiId"] = target.nuki_id;
+    root["appId"] = target.app_id;
+    root["payload"] = payload;
+    root["characteristic"] = "usdio";
+  });
 }
 
-void NukiBridge::relay_send_error(const std::string &error_code) {
+void NukiBridge::relay_send_error(const BridgeRelayTarget &target, const char *reason) {
   // The firmware only has a numeric errorCode; the meaning of its values is unknown, so
   // every failure is reported as 1 and the reason only logged.
-  ESP_LOGW(TAG, "Relay failed: %s", error_code.c_str());
+  ESP_LOGW(TAG, "Relay failed: %s", reason);
   this->keyturner_event_owed_ = true;
-  char buf[256];
-  snprintf(buf, sizeof(buf),
-           "{\"name\":\"KeyturnerResponse\",\"deviceType\":%" PRIu32 ",\"nukiId\":%" PRIu32
-           ",\"appId\":%" PRIu32 ",\"errorCode\":\"1\"}",
-           this->current_relay_.device_type, this->current_relay_.nuki_id, this->current_relay_.app_id);
-  this->cloud_send(buf);
+  this->cloud_send([&](JsonObject root) {
+    root["name"] = "KeyturnerResponse";
+    root["deviceType"] = target.device_type;
+    root["nukiId"] = target.nuki_id;
+    root["appId"] = target.app_id;
+    root["errorCode"] = "1";
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -627,14 +592,16 @@ void NukiBridge::generate_autonomous_token() {
   // sse1..sse9-bridge.nuki.io all resolve; spread new bridges across them.
   this->host_index_ = 1 + esp_random() % 9;
   this->save_credentials();
-  ESP_LOGI(TAG, "Generated autonomous bridge token: %s (sse%u)", this->ws_token_.c_str(), this->host_index_);
+  // The token is the bridge's credential for the cloud, so it isn't logged
+  ESP_LOGI(TAG, "Generated a new bridge token (sse%u)", this->host_index_);
 }
 
-void NukiBridge::start_registration() {
-  ESP_LOGI(TAG, "Re-registering bridge: minting fresh autonomous token...");
+void NukiBridge::reset_registration() {
+  ESP_LOGW(TAG, "Registering as a new bridge. The lock is paired with the old one: unpair it and pair it again");
   this->cloud_disconnect();
   this->generate_autonomous_token();
-  this->set_cloud_state(BridgeCloudState::Disconnected);
+  this->reconnect_interval_ms_ = RECONNECT_INTERVAL_MIN_MS;
+  this->connect_attempted_ = false;
 }
 
 void NukiBridge::load_credentials() {
@@ -644,30 +611,35 @@ void NukiBridge::load_credentials() {
   this->host_pref_ = global_preferences->make_preference<uint8_t>(hash_base + 2);
   this->bridge_id_pref_ = global_preferences->make_preference<uint32_t>(hash_base + 3);
 
-  // If credentials already provided (e.g. from YAML), do not overwrite with stale NVS data
+  std::string stored_token;
+  uint8_t stored_host{0};
+  uint32_t stored_bid{0};
+  uint8_t token_buf[37]{};
+  if (this->token_pref_.load(&token_buf)) {
+    stored_token.assign(reinterpret_cast<char *>(token_buf), strnlen(reinterpret_cast<char *>(token_buf), 36));
+  }
+  this->host_pref_.load(&stored_host);
+  this->bridge_id_pref_.load(&stored_bid);
+
   if (!this->ws_token_.empty()) {
+    // Credentials from YAML win. If they are the stored ones and YAML gives no bridge id,
+    // keep the id the cloud assigned to them earlier: asking again would get a new one,
+    // and the lock is paired with this one.
+    bool same = stored_token == this->ws_token_ && stored_host == this->host_index_;
+    if (same && this->bridge_id_ == 0) {
+      this->bridge_id_ = stored_bid;
+    }
+    if (!same || this->bridge_id_ != stored_bid) {
+      this->save_credentials();
+    }
     return;
   }
 
-  uint8_t saved_token[37]{};
-  if (this->token_pref_.load(&saved_token)) {
-    std::string t(reinterpret_cast<char *>(saved_token), strnlen(reinterpret_cast<char *>(saved_token), 36));
-    if (!t.empty()) {
-      this->ws_token_ = t;
-      ESP_LOGD(TAG, "Loaded bridge token from NVS");
-    }
-  }
-
-  uint8_t saved_host{0};
-  if (this->host_pref_.load(&saved_host) && saved_host > 0) {
-    this->host_index_ = saved_host;
-    ESP_LOGD(TAG, "Loaded host_index from NVS: %u", this->host_index_);
-  }
-
-  uint32_t saved_bid{0};
-  if (this->bridge_id_pref_.load(&saved_bid) && saved_bid > 0) {
-    this->bridge_id_ = saved_bid;
-    ESP_LOGD(TAG, "Loaded bridge_id from NVS: %" PRIu32, this->bridge_id_);
+  if (!stored_token.empty() && stored_host > 0) {
+    this->ws_token_ = stored_token;
+    this->host_index_ = stored_host;
+    this->bridge_id_ = stored_bid;
+    ESP_LOGD(TAG, "Loaded bridge credentials from NVS");
   }
 }
 
@@ -675,20 +647,27 @@ void NukiBridge::save_credentials() {
   uint8_t token_buf[37]{};
   size_t copy_len = std::min(this->ws_token_.size(), (size_t) 36);
   memcpy(token_buf, this->ws_token_.c_str(), copy_len);
-  this->token_pref_.save(&token_buf);
-  this->host_pref_.save(&this->host_index_);
-  this->bridge_id_pref_.save(&this->bridge_id_);
-  ESP_LOGI(TAG, "Bridge credentials saved to NVS");
-}
-
-void NukiBridge::set_cloud_state(BridgeCloudState state) {
-  this->cloud_state_ = state;
-  if (this->cloud_status_sensor_) {
-    this->cloud_status_sensor_->publish_state(this->cloud_state_name(state));
+  // Written right away: a lock paired with a bridge id that got lost in a reboot would
+  // have to be paired again
+  if (this->token_pref_.save(&token_buf) && this->host_pref_.save(&this->host_index_) &&
+      this->bridge_id_pref_.save(&this->bridge_id_) && global_preferences->sync()) {
+    ESP_LOGI(TAG, "Bridge credentials saved to NVS");
+  } else {
+    ESP_LOGE(TAG, "Bridge credentials could not be saved");
   }
 }
 
-std::string NukiBridge::cloud_state_name(BridgeCloudState state) {
+void NukiBridge::set_cloud_state(BridgeCloudState state) {
+  if (state == this->cloud_state_ && this->cloud_status_sensor_ != nullptr && this->cloud_status_sensor_->has_state()) {
+    return;
+  }
+  this->cloud_state_ = state;
+  if (this->cloud_status_sensor_) {
+    this->cloud_status_sensor_->publish_state(cloud_state_name(state));
+  }
+}
+
+const char *NukiBridge::cloud_state_name(BridgeCloudState state) {
   switch (state) {
     case BridgeCloudState::Disconnected: return "disconnected";
     case BridgeCloudState::Connecting:   return "connecting";
@@ -700,10 +679,14 @@ std::string NukiBridge::cloud_state_name(BridgeCloudState state) {
   }
 }
 
-void NukiBridge::fire_event(const std::string &type) {
+void NukiBridge::fire_event(const char *type) {
+#ifdef USE_EVENT
   if (this->cloud_event_) {
     this->cloud_event_->trigger(type);
   }
+#endif
 }
 
 }  // namespace esphome::nuki_lock
+
+#endif  // USE_NUKI_LOCK_BRIDGE

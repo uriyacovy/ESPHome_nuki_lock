@@ -37,7 +37,9 @@
 #include "nuki_ble_constants.h"
 
 #include "nuki_lock_utils.h"
+#ifdef USE_NUKI_LOCK_BRIDGE
 #include "nuki_bridge.h"
+#endif
 
 namespace esphome::nuki_lock {
 
@@ -133,8 +135,6 @@ class NukiLockComponent :
     #ifdef USE_BUTTON
     SUB_BUTTON(unpair)
     SUB_BUTTON(request_calibration)
-    SUB_BUTTON(pair_bridge)
-    SUB_BUTTON(pair_lock)
     #endif
     #ifdef USE_SWITCH
     SUB_SWITCH(pairing_mode)
@@ -274,22 +274,26 @@ class NukiLockComponent :
         Config* get_nuki_lock_config() { return &this->nuki_lock_config_; }
         AdvancedConfig* get_nuki_lock_advanced_config() { return &this->nuki_lock_advanced_config_; }
 
+#ifdef USE_NUKI_LOCK_BRIDGE
         // ── Bridge Integration ──
         uint32_t get_lock_nuki_id() const { return this->nuki_lock_config_.nukiId; }
-        bool can_relay() const {
-            // Indications are routed by authorization id, so a relay may share the link with
-            // one of our own commands.
-            // ... except a door report: the lock didn't answer either while one hung.
-            return this->nuki_lock_.can_start_relay() && !this->door_report_in_flight_;
+        // A request of the app, relayed by the bridge, takes the single command slot like
+        // one of our own operations: it starts only when none of ours is in flight (and its
+        // cooldown is over), and loop() starts none of ours while relay_active().
+        bool can_relay() {
+            return this->nuki_lock_.is_paired_with_lock() && !this->pairing_mode_ && !this->nuki_op_active_ &&
+                   this->nuki_lock_.can_start_relay() &&
+                   millis() - this->last_command_executed_time_ >= this->command_cooldown_millis;
         }
-        bool execute_relay_command(const uint8_t *data, size_t len, std::function<void(bool ok, const uint8_t *resp, size_t resplen)> callback) {
-            return this->nuki_lock_.start_relay(data, len, callback);
+        bool relay_active() const { return this->nuki_lock_.relay_active(); }
+        bool execute_relay_command(const uint8_t *data, size_t len, NukiBle::RelayCallback callback) {
+            return this->nuki_lock_.start_relay(data, len, std::move(callback));
         }
-        void set_bridge(NukiBridge *bridge) { this->bridge_.reset(bridge); }
-        NukiBridge *get_bridge() { return this->bridge_.get(); }
-        void register_bridge() {
-            if (this->bridge_) this->bridge_->start_registration();
+        void set_bridge(NukiBridge *bridge) { this->bridge_ = bridge; }
+        void reset_bridge_registration() {
+            if (this->bridge_ != nullptr) this->bridge_->reset_registration();
         }
+#endif
 
         // Queues a Nuki command (typically a `nuki_lock_.setXxx(...)` call) to run on the
         // single in-flight Nuki BLE command slot. `command` is called repeatedly, once per
@@ -480,7 +484,9 @@ class NukiLockComponent :
         uint32_t door_report_accepted_at_{0};
         uint32_t door_report_failing_since_{0};
         LockState last_lock_state_{LockState::Undefined};
-        std::unique_ptr<NukiBridge> bridge_{nullptr};
+#ifdef USE_NUKI_LOCK_BRIDGE
+        NukiBridge *bridge_{nullptr};
+#endif
 
         // Action flags
         bool open_latch_{false};
@@ -544,19 +550,14 @@ class NukiLockRequestCalibrationButton : public button::Button, public Parented<
         void press_action() override;
 };
 
-class NukiLockPairBridgeButton : public button::Button, public Parented<NukiLockComponent> {
+#ifdef USE_NUKI_LOCK_BRIDGE
+class NukiLockResetBridgeRegistrationButton : public button::Button, public Parented<NukiLockComponent> {
     public:
-        NukiLockPairBridgeButton() = default;
+        NukiLockResetBridgeRegistrationButton() = default;
     protected:
         void press_action() override;
 };
-
-class NukiLockPairLockButton : public button::Button, public Parented<NukiLockComponent> {
-    public:
-        NukiLockPairLockButton() = default;
-    protected:
-        void press_action() override;
-};
+#endif
 #endif
 
 #ifdef USE_SELECT

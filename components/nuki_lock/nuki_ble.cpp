@@ -246,11 +246,14 @@ bool NukiBle::connect_ble(bool pairing) {
 }
 
 void NukiBle::update_connection_state() {
+#ifdef USE_NUKI_LOCK_BRIDGE
   this->check_relay_timeout();
+#endif
   if (this->state() == esphome::esp32_ble_tracker::ClientState::CONNECTING || this->state() == esphome::esp32_ble_tracker::ClientState::DISCONNECTING) {
     return;
   }
 
+#ifdef USE_NUKI_LOCK_BRIDGE
   // A relayed cloud request owns the link until it answers or check_relay_timeout() gives
   // up; the 1s idle timeout would otherwise cut it during service discovery. Afterwards the
   // link lingers briefly, since the app's exchange is several request/response rounds.
@@ -258,6 +261,7 @@ void NukiBle::update_connection_state() {
     this->extend_disconnect_timeout();
     return;
   }
+#endif
 
   if (this->last_start_timeout_ != 0 && ((esp_timer_get_time() / 1000) - this->last_start_timeout_ > this->timeout_duration_)) {
     if (this->state() != esphome::esp32_ble_tracker::ClientState::IDLE) {
@@ -1453,12 +1457,11 @@ bool NukiBle::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gatt
       if (chr != nullptr && param->reg_for_notify.handle == chr->handle) {
         if (param->reg_for_notify.status == ESP_GATT_OK) {
           this->notify_registered_ = true;
-          if (this->relay_pending_write_ && this->usdio_char_ != nullptr) {
-            this->relay_pending_write_ = false;
-            ESP_LOGD(TAG, "Writing pending relay payload (%u bytes)", (unsigned) this->relay_data_.size());
-            this->usdio_char_->write_value(this->relay_data_.data(), this->relay_data_.size(), ESP_GATT_WRITE_TYPE_RSP);
-            this->relay_data_.clear();
+#ifdef USE_NUKI_LOCK_BRIDGE
+          if (this->relay_pending_write_) {
+            this->write_pending_relay_();
           }
+#endif
         } else {
           ESP_LOGW(TAG, "Unable to subscribe characteristic (status %d)", param->reg_for_notify.status);
           this->invalidate_service_cache();
@@ -1504,8 +1507,10 @@ void NukiBle::notify_callback(uint16_t handle, uint8_t* recData, uint16_t length
   }
   print_buffer((uint8_t*)recData, length, false, "Received data", this->debug_nuki_hex_data_);
 
-  // Encrypted messages carry the authorization id in clear at bytes 24..27, so answers to
-  // our own commands stay with us and everything else belongs to the relayed app.
+#ifdef USE_NUKI_LOCK_BRIDGE
+  // While a relay is active none of our own commands run, so what the lock sends belongs
+  // to the relayed app. Encrypted messages carry the authorization id in clear at bytes
+  // 24..27: a late answer to one of our own commands stays with us.
   bool for_relay = this->relay_active_ && isUsdioHandle && length >= 28 &&
                    memcmp(&recData[24], this->authorization_id_, sizeof(this->authorization_id_)) != 0;
   if (for_relay) {
@@ -1518,6 +1523,7 @@ void NukiBle::notify_callback(uint16_t handle, uint8_t* recData, uint16_t length
     }
     return;
   }
+#endif
 
   if ((isGdioHandle && !this->is_lock_ultra()) || (isGdioUltra && (!this->recieve_encrypted_ || length < 24))) {
     //handle not encrypted msg
@@ -1840,6 +1846,7 @@ void NukiBle::set_debug_command(bool enable) {
   this->debug_nuki_command_ = enable;
 }
 
+#ifdef USE_NUKI_LOCK_BRIDGE
 bool NukiBle::is_relay_busy() const {
   return this->relay_active_ || (int32_t) (this->relay_linger_until_ - millis()) > 0;
 }
@@ -1848,42 +1855,77 @@ bool NukiBle::start_relay(const uint8_t *data, size_t len, RelayCallback callbac
   if (!this->can_start_relay()) return false;
   this->relay_active_ = true;
   this->relay_answered_ = false;
-  this->relay_callback_ = callback;
+  this->relay_callback_ = std::move(callback);
   this->relay_start_time_ = millis();
+  this->relay_data_.assign(data, data + len);
+  this->relay_pending_write_ = true;
   this->extend_disconnect_timeout();
 
-  if (!this->connected() || !this->notify_registered_ || this->usdio_char_ == nullptr) {
-    this->relay_pending_write_ = true;
-    this->relay_data_.assign(data, data + len);
-    this->connect();
+  if (!this->connect_ble(false)) {
+    // Connecting: written in ESP_GATTC_REG_FOR_NOTIFY_EVT, or given up on by check_relay_timeout()
     return true;
   }
 
-  this->relay_pending_write_ = false;
-  return this->usdio_char_->write_value(const_cast<uint8_t*>(data), len, ESP_GATT_WRITE_TYPE_RSP) == ESP_OK;
+  auto cb = std::move(this->relay_callback_);  // the caller hears of a failure by the return value
+  this->relay_callback_ = nullptr;
+  this->write_pending_relay_();
+  if (!this->relay_active_) {
+    return false;
+  }
+  this->relay_callback_ = std::move(cb);
+  return true;
 }
 
-void NukiBle::check_relay_timeout() {
-  static const uint32_t RELAY_QUIET_MS = 2000;
-  if (!this->relay_active_) return;
-  bool done = this->relay_answered_ && (millis() - this->relay_last_rx_ > RELAY_QUIET_MS);
-  bool timed_out = !this->relay_answered_ && (millis() - this->relay_start_time_ > 15000);
-  if (!done && !timed_out) return;
-  if (timed_out) {
-    ESP_LOGW(TAG, "Relay operation timed out");
+// Sends the payload waiting in relay_data_. If that fails the relay is over, reported as "no answer".
+void NukiBle::write_pending_relay_() {
+  this->relay_pending_write_ = false;
+  ESP_LOGD(TAG, "Writing relay payload (%u bytes)", (unsigned) this->relay_data_.size());
+  bool written = this->usdio_char_ != nullptr &&
+                 this->usdio_char_->write_value(this->relay_data_.data(), this->relay_data_.size(), ESP_GATT_WRITE_TYPE_RSP) == ESP_OK;
+  this->relay_data_.clear();
+  if (!written) {
+    ESP_LOGW(TAG, "Relay payload could not be written");
+    auto cb = std::move(this->relay_callback_);
+    this->end_relay_();
+    if (cb) {
+      cb(false, nullptr, 0);
+    }
   }
-  auto cb = this->relay_callback_;
+}
+
+void NukiBle::end_relay_() {
+  static const uint32_t RELAY_LINGER_MS = 5000;
   this->relay_active_ = false;
   this->relay_answered_ = false;
   this->relay_pending_write_ = false;
   this->relay_callback_ = nullptr;
   this->relay_data_.clear();
-  static const uint32_t RELAY_LINGER_MS = 5000;
   this->relay_linger_until_ = millis() + RELAY_LINGER_MS;
   this->extend_disconnect_timeout();
+}
+
+void NukiBle::check_relay_timeout() {
+  static const uint32_t RELAY_QUIET_MS = 2000;
+  static const uint32_t RELAY_TIMEOUT_MS = 15000;
+  if (!this->relay_active_) return;
+  bool done = this->relay_answered_ && (millis() - this->relay_last_rx_ > RELAY_QUIET_MS);
+  bool timed_out = !this->relay_answered_ && (millis() - this->relay_start_time_ > RELAY_TIMEOUT_MS);
+  if (!done && !timed_out) {
+    // Still connecting: a failed attempt leaves the client idle, so start the next one
+    if (this->relay_pending_write_ && this->connect_ble(false)) {
+      this->write_pending_relay_();
+    }
+    return;
+  }
+  if (timed_out) {
+    ESP_LOGW(TAG, "Relay operation timed out");
+  }
+  auto cb = std::move(this->relay_callback_);
+  this->end_relay_();
   if (cb) {
     cb(done, nullptr, 0);
   }
 }
+#endif
 
 }  // namespace esphome::nuki_lock
