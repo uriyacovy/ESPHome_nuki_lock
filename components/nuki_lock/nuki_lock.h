@@ -52,6 +52,12 @@ static const uint32_t COOLDOWN_COMMANDS_MILLIS = 1000;
 // final state the lock pushed (see execute_lock_action_step())
 static const uint32_t IGNORE_STATUS_BEACON_AFTER_ACTION_MILLIS = 3000;
 
+// Failed polls (status, config, advanced config, battery report) are retried forever. Each
+// attempt gives Bluetooth priority over wifi, so the delay doubles from the first value to
+// the second one while they keep failing.
+static const uint32_t POLL_RETRY_DELAY_MIN_MILLIS = 1000;
+static const uint32_t POLL_RETRY_DELAY_MAX_MILLIS = 60000;
+
 static const uint8_t MAX_AUTH_DATA_ENTRIES = 10;
 static const uint8_t MAX_EVENT_LOG_ENTRIES = 3;
 
@@ -483,6 +489,17 @@ class NukiLockComponent :
         uint32_t last_command_executed_time_ = 0;
         uint32_t command_cooldown_millis = 0;
         uint32_t ignore_status_beacon_until_ = 0;
+        // Delay between failing polls. The status has its own, so that a failing config or
+        // battery request never holds back the lock state.
+        struct PollBackoff {
+            uint32_t last_error_time{0};
+            uint32_t delay{0};
+            uint8_t errors{0};
+            void on_result(bool success);
+            bool elapsed() const;
+        };
+        PollBackoff status_backoff_{};
+        PollBackoff background_backoff_{};
         uint32_t query_interval_auth_data_ = 0;
         uint32_t query_interval_config_ = 0;
         uint32_t query_interval_battery_report_ = 0;

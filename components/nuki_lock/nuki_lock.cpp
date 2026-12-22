@@ -209,6 +209,24 @@ void NukiLockComponent::process_key_turner_state() {
     }
 }
 
+void NukiLockComponent::PollBackoff::on_result(bool success) {
+    if (success) {
+        this->errors = 0;
+        this->delay = 0;
+        return;
+    }
+    this->last_error_time = millis();
+    this->delay = std::min(POLL_RETRY_DELAY_MIN_MILLIS << this->errors, POLL_RETRY_DELAY_MAX_MILLIS);
+    if (this->errors < 6) {
+        this->errors++;
+    }
+    ESP_LOGD(TAG, "Next attempt in %" PRIu32 "ms at the earliest", this->delay);
+}
+
+bool NukiLockComponent::PollBackoff::elapsed() const {
+    return millis() - this->last_error_time >= this->delay;
+}
+
 void NukiLockComponent::update_status() {
     CmdResult cmd_result = this->nuki_lock_.request_key_turner_state(&(this->retrieved_key_turner_state_));
     if (cmd_result == CmdResult::Working) {
@@ -216,6 +234,7 @@ void NukiLockComponent::update_status() {
     }
     this->status_update_ = false;
     this->nuki_op_active_ = false;
+    this->status_backoff_.on_result(cmd_result == CmdResult::Success);
 
     char str[50] = {0};
     cmd_result_to_string(cmd_result, str);
@@ -254,6 +273,7 @@ void NukiLockComponent::update_config() {
     }
     this->config_update_ = false;
     this->nuki_op_active_ = false;
+    this->background_backoff_.on_result(conf_req_result == CmdResult::Success);
 
     char str[50] = {0};
     cmd_result_to_string(conf_req_result, str);
@@ -361,6 +381,7 @@ void NukiLockComponent::update_advanced_config() {
     }
     this->advanced_config_update_ = false;
     this->nuki_op_active_ = false;
+    this->background_backoff_.on_result(conf_req_result == CmdResult::Success);
 
     char str[50] = {0};
     cmd_result_to_string(conf_req_result, str);
@@ -551,6 +572,7 @@ void NukiLockComponent::update_battery_report() {
     }
     this->battery_report_update_ = false;
     this->nuki_op_active_ = false;
+    this->background_backoff_.on_result(result == CmdResult::Success);
 
     char str[50] = {0};
     cmd_result_to_string(result, str);
@@ -1250,12 +1272,14 @@ void NukiLockComponent::loop()
         } else if (door_ready) {
             start_door_report();
             command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
-        } else if (this->status_update_) {
+        } else if (this->status_update_ && this->status_backoff_.elapsed()) {
             ESP_LOGD(TAG, "Requesting status...");
             this->nuki_op_active_ = true;
             this->nuki_op_step_ = [this] { this->update_status(); };
             this->nuki_op_step_();
             command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
+        } else if (!this->background_backoff_.elapsed()) {
+            idle = true;
         } else if (this->config_update_) {
             ESP_LOGD(TAG, "Requesting config...");
             this->nuki_op_active_ = true;
