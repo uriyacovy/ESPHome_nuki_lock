@@ -372,6 +372,11 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     int64_t get_last_received_beacon_ts() const;
 
     /**
+     * @brief Number of advertisements received from the paired device since boot
+     */
+    uint32_t get_received_beacon_count() const { return this->received_beacon_count_; }
+
+    /**
     * @brief Returns the timestamp (millis) of the last received BLE beacon from the lock.
     *
     * @return Last heartbeat value
@@ -721,6 +726,7 @@ class NukiBle : public esphome::esp32_ble_client::BLEClientBase {
     int64_t last_start_timeout_ = 0;
     int64_t pairing_last_seen_ = 0;
     std::atomic_llong last_received_beacon_ts_;
+    uint32_t received_beacon_count_ = 0;
 
     // Entry count is known up front (lock sends a count notification before the entries
     // themselves), so a single allocation sized to that count avoids std::list's per-node

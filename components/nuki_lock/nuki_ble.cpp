@@ -324,6 +324,7 @@ bool NukiBle::parse_device(const esphome::esp32_ble_tracker::ESPBTDevice &device
 
     this->rssi_ = device.get_rssi();
     this->last_received_beacon_ts_ = (esp_timer_get_time() / 1000);
+    this->received_beacon_count_++;
 
     // Nuki's normal-operation advertisement is a plain iBeacon broadcast (manufacturer
     // data only) - it does not also carry a Service UUID List AD type, so gating this on
