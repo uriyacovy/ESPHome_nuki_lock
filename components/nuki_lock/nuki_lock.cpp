@@ -986,6 +986,9 @@ void NukiLockComponent::execute_lock_action_step() {
     // change too, which would trigger the same request - ignore that for a moment.
     if (is_execution_successful && this->nuki_lock_.take_pushed_key_turner_state(&this->retrieved_key_turner_state_)) {
         ESP_LOGD(TAG, "Using the state pushed by the lock during the action");
+        // The advertisement can flag the change while the action is still running. Drop that
+        // request, or it goes out right away on this connection and times out.
+        this->status_update_ = false;
         this->process_key_turner_state();
         this->ignore_status_beacon_until_ = millis() + IGNORE_STATUS_BEACON_AFTER_ACTION_MILLIS;
         if (this->send_events_) {
