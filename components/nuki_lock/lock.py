@@ -213,6 +213,7 @@ CONF_BLE_GENERAL_TIMEOUT = "ble_general_timeout"
 CONF_BLE_COMMAND_TIMEOUT = "ble_command_timeout"
 CONF_BLE_ACTION_TIMEOUT = "ble_action_timeout"
 CONF_PAIRING_MODE_TIMEOUT = "pairing_mode_timeout"
+CONF_OVERRIDE_SCAN_PARAMETERS = "override_scan_parameters"
 CONF_EVENT = "event"
 
 CONF_HYBRID_MODE = "hybrid_mode"
@@ -674,6 +675,10 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Optional(CONF_PAIRING_AS_APP, default="false"): cv.templatable(cv.boolean),
             cv.Optional(CONF_PAIRING_MODE_TIMEOUT, default="300s"): cv.positive_time_period_seconds,
+            # false: keep the scan_parameters of the user's own esp32_ble_tracker: block
+            # instead of forcing continuous active scanning at 100% duty cycle, which leaves
+            # wifi little airtime on single-radio chips (e.g. ESP32-C3).
+            cv.Optional(CONF_OVERRIDE_SCAN_PARAMETERS, default=True): cv.boolean,
             cv.Optional(CONF_EVENT, default="none"): cv.string,
             cv.Optional(CONF_SECURITY_PIN, default="0"): cv.templatable(cv.uint32_t),
             cv.Optional(CONF_QUERY_INTERVAL_CONFIG, default="3600s"): cv.positive_time_period_seconds,
@@ -804,16 +809,18 @@ async def to_code(config):
     # it's forced here unconditionally - esp32_ble_tracker's own to_code() already ran (it's a
     # dependency), so this plain setter call runs after/overrides it regardless of what the
     # user configured in their own esp32_ble_tracker: block.
-    LOGGER.warning(
-        "nuki_lock is overriding esp32_ble_tracker's scan_parameters to interval=window=40ms "
-        "(Nuki's own recommendation) for faster connections. This applies to ALL BLE scanning "
-        "on this device, not just nuki_lock."
-    )
-    ble_tracker = await cg.get_variable(config[esp32_ble_tracker.CONF_ESP32_BLE_ID])
-    cg.add(ble_tracker.set_scan_interval(64))  # 40ms / 0.625ms per tick
-    cg.add(ble_tracker.set_scan_window(64))  # 40ms / 0.625ms per tick
-    cg.add(ble_tracker.set_scan_active(True))
-    cg.add(ble_tracker.set_scan_continuous(True))
+    # Set override_scan_parameters: false to keep the user's own values.
+    if config[CONF_OVERRIDE_SCAN_PARAMETERS]:
+        LOGGER.warning(
+            "nuki_lock is overriding esp32_ble_tracker's scan_parameters to interval=window=40ms "
+            "(Nuki's own recommendation) for faster connections. This applies to ALL BLE scanning "
+            "on this device, not just nuki_lock. Set override_scan_parameters: false to keep your own."
+        )
+        ble_tracker = await cg.get_variable(config[esp32_ble_tracker.CONF_ESP32_BLE_ID])
+        cg.add(ble_tracker.set_scan_interval(64))  # 40ms / 0.625ms per tick
+        cg.add(ble_tracker.set_scan_window(64))  # 40ms / 0.625ms per tick
+        cg.add(ble_tracker.set_scan_active(True))
+        cg.add(ble_tracker.set_scan_continuous(True))
 
     # Component Settings
     if CONF_PAIRING_MODE_TIMEOUT in config:
