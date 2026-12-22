@@ -274,6 +274,13 @@ class NukiLockComponent :
         void set_lock_action_options(bool force, bool auto_unlock, std::string name_suffix);
 
         NukiLock* get_nuki_lock() { return &this->nuki_lock_; }
+
+        // While paused, no poll (status, config, PIN check, ...) starts a new BLE connection,
+        // e.g. to leave the shared radio to wifi while it reconnects. An operation already in
+        // flight, lock actions and queued commands still run. Resuming refreshes the state,
+        // as status changes may have been missed.
+        void set_polling_paused(bool paused);
+        bool is_polling_paused() const { return this->polling_paused_; }
         Config* get_nuki_lock_config() { return &this->nuki_lock_config_; }
         AdvancedConfig* get_nuki_lock_advanced_config() { return &this->nuki_lock_advanced_config_; }
 
@@ -484,6 +491,7 @@ class NukiLockComponent :
         // separate from action_attempts_, which tracks lock action retries instead.
         uint8_t pending_command_retries_left_ = 0;
         uint32_t status_update_consecutive_errors_ = 0;
+        bool polling_paused_{false};
 
         // Timing & Intervals
         uint32_t last_command_executed_time_ = 0;

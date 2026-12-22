@@ -209,6 +209,20 @@ void NukiLockComponent::process_key_turner_state() {
     }
 }
 
+void NukiLockComponent::set_polling_paused(bool paused) {
+    if (this->polling_paused_ == paused) {
+        return;
+    }
+    this->polling_paused_ = paused;
+    ESP_LOGD(TAG, "Polling %s", paused ? "paused" : "resumed");
+    if (!paused) {
+        // Start over without a pending retry delay
+        this->status_backoff_ = {};
+        this->background_backoff_ = {};
+        this->status_update_ = true;
+    }
+}
+
 void NukiLockComponent::PollBackoff::on_result(bool success) {
     if (success) {
         this->errors = 0;
@@ -1248,7 +1262,7 @@ void NukiLockComponent::loop()
         };
         if (this->nuki_op_active_) {
             this->nuki_op_step_();
-        } else if (this->pin_validation_pending_) {
+        } else if (this->pin_validation_pending_ && !this->polling_paused_) {
             this->nuki_op_active_ = true;
             this->nuki_op_step_ = [this] { this->validate_pin_step(); };
             this->nuki_op_step_();
@@ -1272,6 +1286,8 @@ void NukiLockComponent::loop()
         } else if (door_ready) {
             start_door_report();
             command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
+        } else if (this->polling_paused_) {
+            idle = true;
         } else if (this->status_update_ && this->status_backoff_.elapsed()) {
             ESP_LOGD(TAG, "Requesting status...");
             this->nuki_op_active_ = true;

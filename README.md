@@ -766,6 +766,15 @@ lock:
 **The state doesn't update by itself (only after own actions)**
 - When paired as app, the lock doesn't signal state changes over Bluetooth. Pair as bridge (1st–4th Gen) or use [hybrid mode](#-hybrid-mode-official-mqtt--ble).
 - Check `bt_signal_strength`, weak signals lead to missed advertisements.
+- On a single-radio chip (e.g. ESP32-C3), Bluetooth can be kept quiet while wifi reconnects. While paused, no status, config or PIN request is started; lock actions still run, and resuming refreshes the state:
+
+  ```yaml
+  wifi:
+    on_disconnect:
+      - lambda: id(my_lock).set_polling_paused(true);
+    on_connect:
+      - lambda: id(my_lock).set_polling_paused(false);
+  ```
 
 **The lock shows "unknown" / commands fail**
 - After several failed attempts in a row, the lock entity goes to unknown and `connected` turns off. Usually the Bluetooth link is too weak, or the lock is busy with another device.
