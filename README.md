@@ -383,6 +383,7 @@ Recommendation: 1st–4th Gen without official bridge → **bridge**. Ultra / 5t
 | `security_pin` | The lock's PIN: 4 digits (1st–4th Gen) or 6 digits (Ultra / 5th Gen / Go / Pro, **required for pairing**). Needed for event logs and changing most settings. No leading zeros (000548 → 548). Templatable. | — |
 | `pairing_as_app` | Pair as app instead of bridge, see [Bridge or app?](#bridge-or-app). Templatable. | `false` |
 | `pairing_mode_timeout` | Pairing mode turns itself off after this time | `300s` |
+| `override_scan_parameters` | Force continuous active scanning with interval = window = 40 ms. `false` keeps the `scan_parameters` of your own `esp32_ble_tracker:` block, e.g. to leave more airtime to wifi on single-radio chips | `true` |
 | `event` | Event name for [event logs](#-event-logs) (`nuki` → `esphome.nuki`), `none` disables them | `none` |
 | `query_interval_config` | How often the lock's settings are read | `3600s` |
 | `query_interval_auth_data` | How often the user list (for `Last Unlock User`) is read | `3600s` |
@@ -765,6 +766,15 @@ lock:
 **The state doesn't update by itself (only after own actions)**
 - When paired as app, the lock doesn't signal state changes over Bluetooth. Pair as bridge (1st–4th Gen) or use [hybrid mode](#-hybrid-mode-official-mqtt--ble).
 - Check `bt_signal_strength`, weak signals lead to missed advertisements.
+- On a single-radio chip (e.g. ESP32-C3), Bluetooth can be kept quiet while wifi reconnects. While paused, no status, config or PIN request is started; lock actions still run, and resuming refreshes the state:
+
+  ```yaml
+  wifi:
+    on_disconnect:
+      - lambda: id(my_lock).set_polling_paused(true);
+    on_connect:
+      - lambda: id(my_lock).set_polling_paused(false);
+  ```
 
 **The lock shows "unknown" / commands fail**
 - After several failed attempts in a row, the lock entity goes to unknown and `connected` turns off. Usually the Bluetooth link is too weak, or the lock is busy with another device.

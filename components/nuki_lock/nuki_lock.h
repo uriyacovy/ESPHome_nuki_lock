@@ -52,6 +52,12 @@ static const uint32_t COOLDOWN_COMMANDS_MILLIS = 1000;
 // final state the lock pushed (see execute_lock_action_step())
 static const uint32_t IGNORE_STATUS_BEACON_AFTER_ACTION_MILLIS = 3000;
 
+// Failed polls (status, config, advanced config, battery report) are retried forever. Each
+// attempt gives Bluetooth priority over wifi, so the delay doubles from the first value to
+// the second one while they keep failing.
+static const uint32_t POLL_RETRY_DELAY_MIN_MILLIS = 1000;
+static const uint32_t POLL_RETRY_DELAY_MAX_MILLIS = 60000;
+
 static const uint8_t MAX_AUTH_DATA_ENTRIES = 10;
 static const uint8_t MAX_EVENT_LOG_ENTRIES = 3;
 
@@ -268,6 +274,13 @@ class NukiLockComponent :
         void set_lock_action_options(bool force, bool auto_unlock, std::string name_suffix);
 
         NukiLock* get_nuki_lock() { return &this->nuki_lock_; }
+
+        // While paused, no poll (status, config, PIN check, ...) starts a new BLE connection,
+        // e.g. to leave the shared radio to wifi while it reconnects. An operation already in
+        // flight, lock actions and queued commands still run. Resuming refreshes the state,
+        // as status changes may have been missed.
+        void set_polling_paused(bool paused);
+        bool is_polling_paused() const { return this->polling_paused_; }
         Config* get_nuki_lock_config() { return &this->nuki_lock_config_; }
         AdvancedConfig* get_nuki_lock_advanced_config() { return &this->nuki_lock_advanced_config_; }
 
@@ -478,11 +491,23 @@ class NukiLockComponent :
         // separate from action_attempts_, which tracks lock action retries instead.
         uint8_t pending_command_retries_left_ = 0;
         uint32_t status_update_consecutive_errors_ = 0;
+        bool polling_paused_{false};
 
         // Timing & Intervals
         uint32_t last_command_executed_time_ = 0;
         uint32_t command_cooldown_millis = 0;
         uint32_t ignore_status_beacon_until_ = 0;
+        // Delay between failing polls. The status has its own, so that a failing config or
+        // battery request never holds back the lock state.
+        struct PollBackoff {
+            uint32_t last_error_time{0};
+            uint32_t delay{0};
+            uint8_t errors{0};
+            void on_result(bool success);
+            bool elapsed() const;
+        };
+        PollBackoff status_backoff_{};
+        PollBackoff background_backoff_{};
         uint32_t query_interval_auth_data_ = 0;
         uint32_t query_interval_config_ = 0;
         uint32_t query_interval_battery_report_ = 0;
