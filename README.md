@@ -531,6 +531,8 @@ context:
 Keypad entries (`type: KeypadAction`) also contain `codeId`, and `trigger` can be `arrowkey`, `code`, `fingerprint`, `invalidCode`, `invalidFingerprint` or `notAuthorized`.
 
 For entries of a known keypad code, `codeName` holds the name of that code (`authorizationName` is the keypad itself). The component reads the keypad entries at boot, with the auth data interval and when it sees an unknown `codeId`. A code added in the Nuki app can therefore be missing `codeName` on its first use.
+
+The *Last Unlock User* text sensor shows the code name as well, and falls back to the keypad's name if the code is unknown.
 </details>
 
 ---

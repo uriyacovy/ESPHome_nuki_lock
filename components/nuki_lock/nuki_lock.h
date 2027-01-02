@@ -419,6 +419,8 @@ class NukiLockComponent :
         uint32_t auth_id_ = 0;
         char auth_name_[33] = {0};
         const char* get_auth_name(uint32_t authId) const;
+        // Name of the keypad code behind the newest log entry, empty for any other entry
+        std::string unlock_user_code_name_;
         uint32_t auth_data_ready_time_ = 0;
 
         // Keypad management

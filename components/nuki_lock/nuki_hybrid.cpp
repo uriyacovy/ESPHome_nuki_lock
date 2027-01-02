@@ -203,6 +203,8 @@ void NukiLockComponent::hybrid_on_message(const char *key, const char *payload) 
         if (this->last_unlock_user_text_sensor_ != nullptr) {
             if ((NukiTrigger)trigger == NukiTrigger::Manual) {
                 this->last_unlock_user_text_sensor_->publish_state("Manual");
+            } else if (const auto code = this->keypad_code_names_.find(code_id); code != this->keypad_code_names_.end()) {
+                this->last_unlock_user_text_sensor_->publish_state(code->second);
             } else if (const char *name = this->get_auth_name(auth_id)) {
                 this->last_unlock_user_text_sensor_->publish_state(name);
             }
