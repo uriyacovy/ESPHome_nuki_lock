@@ -351,7 +351,7 @@ bool NukiLock::is_keypad_battery_critical() {
 }
 
 bool NukiLockComponent::valid_keypad_id(int32_t id) {
-    bool is_valid = std::find(keypad_code_ids_.begin(), keypad_code_ids_.end(), id) != keypad_code_ids_.end();
+    bool is_valid = this->keypad_code_names_.count(id) > 0;
     if (!is_valid) {
         ESP_LOGE(TAG, "Keypad id %" PRId32 " unknown.", id);
     }
@@ -521,7 +521,7 @@ void NukiLockComponent::print_keypad_entries() {
 
             std::sort(entries.begin(), entries.end(), [](const KeypadEntry& a, const KeypadEntry& b) { return a.codeId < b.codeId; });
 
-            this->cache_keypad_code_ids(entries);
+            this->cache_keypad_entries(entries);
             for (const auto& entry : entries) {
                 ESP_LOGI(TAG, "keypad #%d %s is %s", entry.codeId, entry.name, entry.enabled ? "enabled" : "disabled");
             }
@@ -531,12 +531,34 @@ void NukiLockComponent::print_keypad_entries() {
     });
 }
 
-void NukiLockComponent::cache_keypad_code_ids(const std::vector<KeypadEntry> &entries) {
-    this->keypad_code_ids_.clear();
-    this->keypad_code_ids_.reserve(entries.size());
+void NukiLockComponent::cache_keypad_entries(const std::vector<KeypadEntry> &entries) {
+    this->keypad_code_names_.clear();
     for (const auto &entry : entries) {
-        this->keypad_code_ids_.push_back(entry.codeId);
+        const char *name = reinterpret_cast<const char *>(entry.name);
+        this->keypad_code_names_[entry.codeId] = std::string(name, strnlen(name, sizeof(entry.name)));
     }
+}
+
+void NukiLockComponent::update_keypad_entries() {
+    CmdResult result = CmdResult::Failed;
+    if (keypad_paired_ && this->pin_state_ == PinState::Valid) {
+        result = this->nuki_lock_.retrieve_keypad_entries(0, 0xffff);
+        if (result == CmdResult::Working) {
+            return;  // still in flight on the single Nuki command slot; retry next tick
+        }
+
+        if (result == CmdResult::Success) {
+            std::vector<KeypadEntry> entries;
+            this->nuki_lock_.get_keypad_entries(&entries);
+            this->cache_keypad_entries(entries);
+            ESP_LOGD(TAG, "Cached %zu keypad entries", entries.size());
+        } else {
+            ESP_LOGE(TAG, "update_keypad_entries: retrieve_keypad_entries failed (result %d)", result);
+        }
+    }
+
+    this->keypad_entries_update_ = false;
+    this->nuki_op_active_ = false;
 }
 
 void NukiLockComponent::report_keypad_entry(std::map<std::string, std::string> data,
@@ -552,7 +574,7 @@ void NukiLockComponent::report_keypad_entry(std::map<std::string, std::string> d
             if (result == CmdResult::Success) {
                 std::vector<KeypadEntry> entries;
                 this->nuki_lock_.get_keypad_entries(&entries);
-                this->cache_keypad_code_ids(entries);
+                this->cache_keypad_entries(entries);
 
                 // "found" is only present if the entries could be read
                 data["found"] = "false";

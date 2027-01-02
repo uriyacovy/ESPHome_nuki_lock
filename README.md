@@ -529,6 +529,8 @@ context:
 ```
 
 Keypad entries (`type: KeypadAction`) also contain `codeId`, and `trigger` can be `arrowkey`, `code`, `fingerprint`, `invalidCode`, `invalidFingerprint` or `notAuthorized`.
+
+For entries of a known keypad code, `codeName` holds the name of that code (`authorizationName` is the keypad itself). The component reads the keypad entries at boot, with the auth data interval and when it sees an unknown `codeId`. A code added in the Nuki app can therefore be missing `codeName` on its first use.
 </details>
 
 ---
@@ -594,7 +596,7 @@ data:
   id: 1
 ```
 
-`update` and `delete` only accept ids the component has read from the lock since boot, so run *print keypad entries* first.
+`update` and `delete` only accept ids the component has read from the lock since boot. With events enabled it reads them on its own; otherwise run *print keypad entries* first.
 
 ### Keypad result events
 
