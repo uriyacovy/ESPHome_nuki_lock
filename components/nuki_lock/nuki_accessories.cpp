@@ -401,12 +401,19 @@ void NukiLockComponent::add_keypad_entry(std::string name, int32_t code) {
     memcpy(&entry.name, name.c_str(), name_len > 20 ? 20 : name_len);
     entry.code = code;
 
-    this->queue_nuki_command([this, entry] { return this->nuki_lock_.add_keypad_entry(entry); }, [](CmdResult result) {
+    this->queue_nuki_command([this, entry] { return this->nuki_lock_.add_keypad_entry(entry); }, [this, entry](CmdResult result) {
         if (result == CmdResult::Success) {
             ESP_LOGI(TAG, "add_keypad_entry is sucessful");
         } else {
             ESP_LOGE(TAG, "add_keypad_entry: add_keypad_entry failed (result %d)", result);
         }
+
+        // The lock assigns the id, so the new entry is identified by name and code
+        this->report_keypad_entry(
+            {{"action", "add"}, {"result", result == CmdResult::Success ? "success" : "failed"}},
+            [entry](const KeypadEntry &other) {
+                return other.code == entry.code && memcmp(other.name, entry.name, sizeof(entry.name)) == 0;
+            });
     });
 }
 
@@ -439,12 +446,18 @@ void NukiLockComponent::update_keypad_entry(int32_t id, std::string name, int32_
     entry.code = code;
     entry.enabled = enabled ? 1 : 0;
 
-    this->queue_nuki_command([this, entry] { return this->nuki_lock_.update_keypad_entry(entry); }, [](CmdResult result) {
+    this->queue_nuki_command([this, entry] { return this->nuki_lock_.update_keypad_entry(entry); }, [this, id](CmdResult result) {
         if (result == CmdResult::Success) {
             ESP_LOGI(TAG, "update_keypad_entry is sucessful");
         } else {
             ESP_LOGE(TAG, "update_keypad_entry: update_keypad_entry failed (result %d)", result);
         }
+
+        this->report_keypad_entry(
+            {{"action", "update"},
+             {"result", result == CmdResult::Success ? "success" : "failed"},
+             {"id", std::to_string(id)}},
+            [id](const KeypadEntry &other) { return other.codeId == id; });
     });
 }
 
@@ -469,12 +482,18 @@ void NukiLockComponent::delete_keypad_entry(int32_t id) {
         return;
     }
 
-    this->queue_nuki_command([this, id] { return this->nuki_lock_.delete_keypad_entry(id); }, [](CmdResult result) {
+    this->queue_nuki_command([this, id] { return this->nuki_lock_.delete_keypad_entry(id); }, [this, id](CmdResult result) {
         if (result == CmdResult::Success) {
             ESP_LOGI(TAG, "delete_keypad_entry is sucessful");
         } else {
             ESP_LOGE(TAG, "delete_keypad_entry: delete_keypad_entry failed (result %d)", result);
         }
+
+        this->report_keypad_entry(
+            {{"action", "delete"},
+             {"result", result == CmdResult::Success ? "success" : "failed"},
+             {"id", std::to_string(id)}},
+            [id](const KeypadEntry &other) { return other.codeId == id; });
     });
 }
 
@@ -502,16 +521,58 @@ void NukiLockComponent::print_keypad_entries() {
 
             std::sort(entries.begin(), entries.end(), [](const KeypadEntry& a, const KeypadEntry& b) { return a.codeId < b.codeId; });
 
-            keypad_code_ids_.clear();
-            keypad_code_ids_.reserve(entries.size());
+            this->cache_keypad_code_ids(entries);
             for (const auto& entry : entries) {
-                keypad_code_ids_.push_back(entry.codeId);
                 ESP_LOGI(TAG, "keypad #%d %s is %s", entry.codeId, entry.name, entry.enabled ? "enabled" : "disabled");
             }
         } else {
             ESP_LOGE(TAG, "print_keypad_entries: retrieve_keypad_entries failed (result %d)", result);
         }
     });
+}
+
+void NukiLockComponent::cache_keypad_code_ids(const std::vector<KeypadEntry> &entries) {
+    this->keypad_code_ids_.clear();
+    this->keypad_code_ids_.reserve(entries.size());
+    for (const auto &entry : entries) {
+        this->keypad_code_ids_.push_back(entry.codeId);
+    }
+}
+
+void NukiLockComponent::report_keypad_entry(std::map<std::string, std::string> data,
+                                            std::function<bool(const KeypadEntry &)> matches) {
+#ifdef USE_API_HOMEASSISTANT_SERVICES
+    if (!this->send_events_) {
+        return;
+    }
+
+    this->queue_nuki_command(
+        [this] { return this->nuki_lock_.retrieve_keypad_entries(0, 0xffff); },
+        [this, data, matches](CmdResult result) mutable {
+            if (result == CmdResult::Success) {
+                std::vector<KeypadEntry> entries;
+                this->nuki_lock_.get_keypad_entries(&entries);
+                this->cache_keypad_code_ids(entries);
+
+                // "found" is only present if the entries could be read
+                data["found"] = "false";
+                for (const auto &entry : entries) {
+                    if (!matches(entry)) {
+                        continue;
+                    }
+                    const char *name = reinterpret_cast<const char *>(entry.name);
+                    data["found"] = "true";
+                    data["id"] = std::to_string(entry.codeId);
+                    data["name"] = std::string(name, strnlen(name, sizeof(entry.name)));
+                    data["enabled"] = entry.enabled ? "true" : "false";
+                }
+            } else {
+                ESP_LOGE(TAG, "report_keypad_entry: retrieve_keypad_entries failed (result %d)", result);
+            }
+
+            this->fire_homeassistant_event(std::string(this->event_) + "_keypad", data);
+        });
+#endif
 }
 
 }  // namespace esphome::nuki_lock

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+#include <map>
+#include <string>
 
 #include "esphome/core/component.h"
 #include "esphome/components/lock/lock.h"
@@ -35,6 +37,7 @@
 
 #include "nuki_lock_protocol.h"
 #include "nuki_ble_constants.h"
+#include "nuki_accessories.h"
 
 #include "nuki_lock_utils.h"
 
@@ -422,6 +425,12 @@ class NukiLockComponent :
         bool valid_keypad_id(int32_t id);
         bool valid_keypad_name(std::string name);
         bool valid_keypad_code(int32_t code);
+        // Remembers the ids of the lock's keypad entries for valid_keypad_id()
+        void cache_keypad_code_ids(const std::vector<KeypadEntry> &entries);
+        // After a keypad write, reads the entries back from the lock and sends `data`, completed
+        // with the entry selected by `matches`, as a "<event>_keypad" event to Home Assistant
+        void report_keypad_entry(std::map<std::string, std::string> data,
+                                 std::function<bool(const KeypadEntry &)> matches);
         bool keypad_paired_{false};
         std::vector<uint16_t> keypad_code_ids_;
 
