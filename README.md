@@ -529,6 +529,10 @@ context:
 ```
 
 Keypad entries (`type: KeypadAction`) also contain `codeId`, and `trigger` can be `arrowkey`, `code`, `fingerprint`, `invalidCode`, `invalidFingerprint` or `notAuthorized`.
+
+For entries of a known keypad code, `codeName` holds the name of that code (`authorizationName` is the keypad itself). The component reads the keypad entries at boot, with the auth data interval and when it sees an unknown `codeId`. A code added in the Nuki app can therefore be missing `codeName` on its first use.
+
+The *Last Unlock User* text sensor shows the code name as well, and falls back to the keypad's name if the code is unknown.
 </details>
 
 ---
@@ -592,6 +596,45 @@ data:
 action: esphome.<NODE_NAME>_delete_keypad_entry
 data:
   id: 1
+```
+
+`update` and `delete` only accept ids the component has read from the lock since boot. With events enabled it reads them on its own; otherwise run *print keypad entries* first.
+
+### Keypad result events
+
+With [event logs](#-event-logs) enabled (`event` set and `homeassistant_services: true`), every add, update and delete is followed by a read of the entries from the lock and an event named `esphome.<event>_keypad`, e.g. `esphome.nuki_keypad`. The event never contains the code.
+
+| Field | Content |
+|---|---|
+| `action` | `add`, `update` or `delete` |
+| `result` | `success` or `failed`, the lock's answer to the write |
+| `found` | `true` or `false`, whether the entry is on the lock. Missing if the entries could not be read |
+| `id` | Entry id. Missing for an `add` whose entry was not found |
+| `name`, `enabled` | As stored on the lock. Only present if `found` is `true` |
+
+To verify a change, check `enabled` (or `found` after a delete) instead of relying on `result` alone. No event is sent if the action is rejected right away (not paired, invalid PIN, unknown id, invalid name or code) or if another command replaces the pending one, so automations need a timeout:
+
+```yaml
+actions:
+  - action: esphome.<NODE_NAME>_update_keypad_entry
+    data:
+      id: 1
+      name: "Name"
+      code: 123456
+      enabled: false
+  - wait_for_trigger:
+      - trigger: event
+        event_type: esphome.nuki_keypad
+        event_data:
+          action: update
+          id: "1"
+    timeout:
+      minutes: 2
+  - if: "{{ wait.trigger is none or wait.trigger.event.data.get('enabled') != 'false' }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          message: "Keypad entry 1 was not disabled"
 ```
 
 ---

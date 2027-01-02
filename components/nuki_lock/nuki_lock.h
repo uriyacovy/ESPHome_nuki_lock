@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+#include <map>
+#include <string>
 
 #include "esphome/core/component.h"
 #include "esphome/components/lock/lock.h"
@@ -35,6 +37,7 @@
 
 #include "nuki_lock_protocol.h"
 #include "nuki_ble_constants.h"
+#include "nuki_accessories.h"
 
 #include "nuki_lock_utils.h"
 
@@ -416,14 +419,25 @@ class NukiLockComponent :
         uint32_t auth_id_ = 0;
         char auth_name_[33] = {0};
         const char* get_auth_name(uint32_t authId) const;
+        // Name of the keypad code behind the newest log entry, empty for any other entry
+        std::string unlock_user_code_name_;
         uint32_t auth_data_ready_time_ = 0;
 
         // Keypad management
         bool valid_keypad_id(int32_t id);
         bool valid_keypad_name(std::string name);
         bool valid_keypad_code(int32_t code);
+        // Remembers id and name of the lock's keypad entries, for valid_keypad_id() and the
+        // codeName of keypad log events
+        void cache_keypad_entries(const std::vector<KeypadEntry> &entries);
+        // Reads the keypad entries from the lock to fill that cache
+        void update_keypad_entries();
+        // After a keypad write, reads the entries back from the lock and sends `data`, completed
+        // with the entry selected by `matches`, as a "<event>_keypad" event to Home Assistant
+        void report_keypad_entry(std::map<std::string, std::string> data,
+                                 std::function<bool(const KeypadEntry &)> matches);
         bool keypad_paired_{false};
-        std::vector<uint16_t> keypad_code_ids_;
+        std::map<uint16_t, std::string> keypad_code_names_;
 
         // Connection & State flags
         bool connected_{false};
@@ -436,6 +450,7 @@ class NukiLockComponent :
         bool config_update_{false};
         bool advanced_config_update_{false};
         bool auth_data_update_{false};
+        bool keypad_entries_update_{false};
         bool event_log_update_{false};
         bool battery_report_update_{false};
 

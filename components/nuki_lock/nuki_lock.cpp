@@ -780,6 +780,14 @@ void NukiLockComponent::process_log_entries() {
                     strncpy(this->auth_name_, authNameFromEntries, sizeof(this->auth_name_) - 1);
                     this->auth_name_[sizeof(this->auth_name_) - 1] = '\0';
                 }
+
+                this->unlock_user_code_name_.clear();
+                if (log.loggingType == LoggingType::KeypadAction) {
+                    const auto code = this->keypad_code_names_.find(256U * log.data[4] + log.data[3]);
+                    if (code != this->keypad_code_names_.end()) {
+                        this->unlock_user_code_name_ = code->second;
+                    }
+                }
             }
         }
 
@@ -846,6 +854,14 @@ void NukiLockComponent::process_log_entries() {
                     unsigned int codeId = 256U * log.data[4] + log.data[3];
                     snprintf(num_buffer, sizeof(num_buffer), "%u", codeId);
                     event_data["codeId"] = num_buffer;
+
+                    // Code id 0 stands for the keypad's arrow key, which has no entry
+                    const auto code = this->keypad_code_names_.find(codeId);
+                    if (code != this->keypad_code_names_.end()) {
+                        event_data["codeName"] = code->second;
+                    } else if (codeId != 0 && log.index > this->last_rolling_log_id) {
+                        this->keypad_entries_update_ = true;
+                    }
                     break;
                 }
 
@@ -876,7 +892,9 @@ void NukiLockComponent::process_log_entries() {
 
     #ifdef USE_TEXT_SENSOR
     if (this->last_unlock_user_text_sensor_ != nullptr) {
-        this->last_unlock_user_text_sensor_->publish_state(this->auth_name_);
+        // For a keypad code the person is more telling than the keypad's authorization name
+        this->last_unlock_user_text_sensor_->publish_state(
+            this->unlock_user_code_name_.empty() ? std::string(this->auth_name_) : this->unlock_user_code_name_);
     }
     #endif
 }
@@ -1265,6 +1283,12 @@ void NukiLockComponent::loop()
             this->nuki_op_step_ = [this] { this->update_auth_data(); };
             this->nuki_op_step_();
             command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
+        } else if (this->keypad_entries_update_) {
+            ESP_LOGD(TAG, "Requesting keypad entries...");
+            this->nuki_op_active_ = true;
+            this->nuki_op_step_ = [this] { this->update_keypad_entries(); };
+            this->nuki_op_step_();
+            command_cooldown_millis = COOLDOWN_COMMANDS_MILLIS;
         } else if (this->event_log_update_) {
             ESP_LOGD(TAG, "Requesting event logs...");
             this->nuki_op_active_ = true;
@@ -1559,6 +1583,7 @@ void NukiLockComponent::setup_lock(bool new_pairing) {
     this->battery_report_update_ = true;
     if (this->send_events_) {
         this->auth_data_update_ = true;
+        this->keypad_entries_update_ = true;
         this->event_log_update_ = true;
     }
 
@@ -1589,6 +1614,7 @@ void NukiLockComponent::setup_intervals(bool setup) {
 
         this->set_interval("update_auth_data", this->query_interval_auth_data_ * 1000, [this]() {
             this->auth_data_update_ = true;
+            this->keypad_entries_update_ = this->send_events_;
         });
 
         this->set_interval("update_battery_report", this->query_interval_battery_report_ * 1000, [this]() {
